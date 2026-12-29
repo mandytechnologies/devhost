@@ -1,0 +1,1743 @@
+//! The actions behind each `devhost` command, running everything natively
+//! (Apache, PHP-FPM, MySQL, Mailpit) with no Docker.
+
+use crate::apache::{self, Apache, ApacheSettings};
+use crate::components::{self, Component};
+use crate::config::{SiteConfig, CONFIG_FILE, DEFAULT_PHP, SUPPORTED_PHP};
+use crate::hosts;
+use crate::paths::{hosts_path, Paths};
+use crate::proc;
+use crate::registry::Registry;
+use crate::render::{self, DB_USER, MAIL_PORT, SMTP_PORT};
+use crate::settings::{self, Settings};
+use crate::runtime::Runner;
+use crate::tls;
+use anyhow::{bail, Context, Result};
+use serde::Serialize;
+use std::env;
+use std::fs;
+use std::net::{SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+const APACHE: &str = "apache";
+const MYSQL: &str = "mysql";
+const MAILPIT: &str = "mailpit";
+const SEARCH: &str = "search";
+
+fn php_service(minor: &str) -> String {
+    format!("php-{minor}")
+}
+
+fn s(p: &Path) -> String {
+    p.to_string_lossy().into_owned()
+}
+
+/// The mail catcher is only downloaded while it is switched on.
+fn skip_mail_download() -> bool {
+    Paths::discover().map(|p| !mail_enabled(&p)).unwrap_or(false)
+}
+
+/// Advanced: `DEVHOST_NO_DB=1` skips the database server (for sites that do not need one).
+fn skip_db() -> bool {
+    env::var("DEVHOST_NO_DB").map(|v| v == "1").unwrap_or(false)
+        || Paths::discover().map(|p| !Settings::load(&p).mysql_enabled).unwrap_or(false)
+}
+
+fn db_password(paths: &Paths) -> String {
+    Settings::load(paths).mysql_password
+}
+
+/// Advanced: use other ports than 80 and 443 (for example when another app owns them).
+fn web_ports() -> (u16, u16) {
+    let saved = Paths::discover().map(|p| Settings::load(&p)).unwrap_or_default();
+    let get = |k: &str, d: u16| env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+    (get("DEVHOST_HTTP_PORT", saved.http_port), get("DEVHOST_HTTPS_PORT", saved.https_port))
+}
+
+fn mysql_port(paths: &Paths) -> u16 {
+    Settings::load(paths).mysql_port
+}
+
+fn log_tail(paths: &Paths, service: &str) -> String {
+    let text = fs::read_to_string(paths.log_file(service)).unwrap_or_default();
+    let lines: Vec<&str> = text.lines().collect();
+    let tail = &lines[lines.len().saturating_sub(8)..];
+    if tail.is_empty() { String::new() } else { format!("\n{}", tail.join("\n")) }
+}
+
+/// Walk up from `start` to find the folder holding devhost.yaml.
+pub fn find_project_root(start: &Path) -> Result<PathBuf> {
+    let mut dir = Some(start);
+    while let Some(d) = dir {
+        if d.join(CONFIG_FILE).exists() {
+            return Ok(d.to_path_buf());
+        }
+        dir = d.parent();
+    }
+    bail!("no {CONFIG_FILE} found here. Run `devhost init` in your project folder first")
+}
+
+pub fn load_site(root: &Path) -> Result<SiteConfig> {
+    SiteConfig::load(&root.join(CONFIG_FILE))
+}
+
+// ---------- programs ----------
+
+/// The programs a site needs.
+pub fn needed_for(cfg: &SiteConfig) -> Vec<Component> {
+    let mut v = vec![Component::Php(cfg.php.clone())];
+    if !skip_mail_download() {
+        v.push(Component::Mailpit);
+    }
+    if !skip_db() {
+        v.push(Component::Mysql);
+    }
+    if Paths::discover().map(|p| Settings::load(&p).search_enabled).unwrap_or(false) {
+        v.push(Component::Search);
+    }
+    v
+}
+
+/// What a site cannot run without. WP-CLI is left out: it is fetched when first used.
+fn core_set() -> Vec<Component> {
+    let mut set = components::base_set(DEFAULT_PHP);
+    set.retain(|c| *c != Component::WpCli);
+    set
+}
+
+fn all_installed(paths: &Paths) -> bool {
+    core_set().iter().all(|c| c.installed(paths))
+}
+
+/// Download one program by its id (for the Services page).
+pub fn install_component(paths: &Paths, r: &Runner, id: &str) -> Result<()> {
+    let Some(c) = Component::from_id(id) else { bail!("unknown program '{id}'") };
+    paths.ensure_dirs()?;
+    components::ensure(paths, r, &[c])
+}
+
+/// First-time setup: download the programs DevHost needs.
+pub fn setup(paths: &Paths, r: &Runner) -> Result<()> {
+    paths.ensure_dirs()?;
+    let mut set = components::base_set(DEFAULT_PHP);
+    if skip_db() {
+        set.retain(|c| *c != Component::Mysql);
+    }
+    components::ensure(paths, r, &set)?;
+    ensure_mail(paths, r)?;
+    ensure_db(paths, r)?;
+    println!("✓ DevHost is ready. Run `devhost init` in a project folder to add your first site.");
+    Ok(())
+}
+
+// ---------- database ----------
+
+fn mysql_args<'a>(paths: &'a Paths, with_password: bool, sock: &'a str) -> Vec<String> {
+    let mut a = vec!["--protocol=socket".to_string(), format!("--socket={sock}"), format!("-u{DB_USER}")];
+    if with_password {
+        a.push(format!("-p{}", db_password(paths)));
+    }
+    a
+}
+
+fn mysql_exec(paths: &Paths, r: &Runner, sql: &str, with_password: bool) -> Result<()> {
+    let sock = s(&paths.mysql_socket());
+    let mut args = mysql_args(paths, with_password, &sock);
+    args.push("-e".into());
+    args.push(sql.to_string());
+    let refs: Vec<&str> = args.iter().map(|x| x.as_str()).collect();
+    r.run_quiet(&s(&components::mysql_bin(paths, "mysql")), &refs)
+}
+
+fn mysql_ready(paths: &Paths, r: &Runner, with_password: bool) -> bool {
+    let sock = s(&paths.mysql_socket());
+    let mut args = mysql_args(paths, with_password, &sock);
+    args.push("-e".into());
+    args.push("SELECT 1".into());
+    let refs: Vec<&str> = args.iter().map(|x| x.as_str()).collect();
+    r.succeeds(&s(&components::mysql_bin(paths, "mysql")), &refs)
+}
+
+/// Make sure the database server is initialised and running.
+fn ensure_db(paths: &Paths, r: &Runner) -> Result<()> {
+    if skip_db() {
+        return Ok(());
+    }
+    let mysqld = components::mysql_bin(paths, "mysqld");
+    let basedir = Component::Mysql.dir(paths);
+    let conf = paths.mysql_conf();
+    if let Some(dir) = conf.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    fs::write(&conf, render::my_cnf(paths, &basedir))?;
+    let defaults = format!("--defaults-file={}", conf.display());
+
+    let marker = paths.home.join("mysql/.configured");
+    let initialised = paths.mysql_data().join("auto.cnf").exists();
+    if !initialised {
+        println!("Preparing the database (first time only)...");
+        if !r.dry_run {
+            let _ = fs::remove_dir_all(paths.mysql_data());
+            fs::create_dir_all(paths.mysql_data())?;
+            let _ = fs::remove_file(&marker);
+        }
+        r.run_quiet(&s(&mysqld), &[&defaults, "--initialize-insecure"])
+            .with_context(|| format!("could not prepare the database{}", log_tail(paths, "mysql-error")))?;
+    }
+
+    proc::start(r, paths, MYSQL, &mysqld, &[defaults], &[])?;
+    proc::wait_until(r, "The database server", 90, || {
+        proc::is_running(paths, MYSQL) && paths.mysql_socket().exists()
+    })
+    .map_err(|e| anyhow::anyhow!("{e}{}", log_tail(paths, "mysql-error")))?;
+
+    if !marker.exists() {
+        // A fresh server has a root user without a password. Give it the one sites expect.
+        let secured = !r.dry_run && mysql_ready(paths, r, true);
+        if !secured {
+            proc::wait_until(r, "The database server", 30, || mysql_ready(paths, r, false))?;
+            let pw = settings::sql_quote(&db_password(paths));
+            let sql = format!(
+                "ALTER USER 'root'@'localhost' IDENTIFIED WITH mysql_native_password BY '{pw}'; \
+                 CREATE USER IF NOT EXISTS 'root'@'127.0.0.1' IDENTIFIED WITH mysql_native_password BY '{pw}'; \
+                 GRANT ALL PRIVILEGES ON *.* TO 'root'@'127.0.0.1' WITH GRANT OPTION; \
+                 CREATE USER IF NOT EXISTS 'root'@'::1' IDENTIFIED WITH mysql_native_password BY '{pw}'; \
+                 GRANT ALL PRIVILEGES ON *.* TO 'root'@'::1' WITH GRANT OPTION; \
+                 FLUSH PRIVILEGES;"
+            );
+            mysql_exec(paths, r, &sql, false)?;
+        }
+        if !r.dry_run {
+            fs::write(&marker, "ok")?;
+        }
+    }
+    proc::wait_until(r, "The database server", 30, || mysql_ready(paths, r, true))?;
+    Ok(())
+}
+
+fn create_database(paths: &Paths, r: &Runner, cfg: &SiteConfig) -> Result<()> {
+    if skip_db() {
+        return Ok(());
+    }
+    let sql = format!(
+        "CREATE DATABASE IF NOT EXISTS `{}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci",
+        cfg.db_name()
+    );
+    mysql_exec(paths, r, &sql, true)
+}
+
+/// Whether the mail catcher is switched on (it is, unless the user turned it off).
+pub fn mail_enabled(paths: &Paths) -> bool {
+    !paths.mail_off_marker().exists()
+}
+
+/// Switch the mail catcher on or off. Off stops Mailpit and makes PHP discard outgoing mail.
+pub fn set_mail(paths: &Paths, r: &Runner, on: bool) -> Result<()> {
+    paths.ensure_dirs()?;
+    if !r.dry_run {
+        if on {
+            let _ = fs::remove_file(paths.mail_off_marker());
+        } else {
+            fs::write(paths.mail_off_marker(), "")?;
+        }
+    }
+    if !on {
+        proc::stop(r, paths, MAILPIT)?;
+    }
+    // Running PHP versions read the new setting without dropping requests.
+    for minor in running_php(paths) {
+        write_php_files(paths, &minor)?;
+        proc::reload_graceful(paths, &php_service(&minor));
+    }
+    if on && proc::is_running(paths, APACHE) {
+        components::ensure(paths, r, &[Component::Mailpit])?;
+        ensure_mail(paths, r)?;
+    }
+    Ok(())
+}
+
+fn ensure_mail(paths: &Paths, r: &Runner) -> Result<()> {
+    if !mail_enabled(paths) {
+        return Ok(());
+    }
+    let args = vec![
+        "--smtp".to_string(),
+        format!("127.0.0.1:{SMTP_PORT}"),
+        "--listen".to_string(),
+        format!("127.0.0.1:{MAIL_PORT}"),
+        "--database".to_string(),
+        s(&paths.mailpit_db()),
+    ];
+    proc::start(r, paths, MAILPIT, &components::mailpit_bin(paths), &args, &[])
+}
+
+// ---------- search engine (Elasticsearch) ----------
+
+pub fn search_enabled(paths: &Paths) -> bool {
+    Settings::load(paths).search_enabled
+}
+
+fn search_ready(r: &Runner, port: u16) -> bool {
+    r.succeeds("curl", &["-sf", "--max-time", "2", &format!("http://127.0.0.1:{port}/_cluster/health")])
+}
+
+/// The settings files for Elasticsearch: one small config of our own, so the downloaded
+/// program is never edited. Memory, port and data folder come from DevHost's settings.
+fn write_search_config(paths: &Paths, st: &Settings) -> Result<()> {
+    let home = components::Component::Search.dir(paths);
+    let conf = paths.search_conf();
+    fs::create_dir_all(conf.join("jvm.options.d"))?;
+    fs::create_dir_all(paths.search_data())?;
+    for f in ["jvm.options", "log4j2.properties"] {
+        let from = home.join("config").join(f);
+        if from.exists() {
+            fs::copy(&from, conf.join(f))?;
+        }
+    }
+    let heap = st.search_heap_mb.max(256);
+    fs::write(conf.join("jvm.options.d/devhost.options"), format!("-Xms{heap}m\n-Xmx{heap}m\n"))?;
+    let yml = format!(
+        "cluster.name: devhost\nnode.name: devhost\npath.data: \"{data}\"\npath.logs: \"{logs}\"\n\
+         network.host: 127.0.0.1\nhttp.port: {port}\ndiscovery.type: single-node\n\
+         xpack.security.enabled: false\nxpack.ml.enabled: false\n\
+         ingest.geoip.downloader.enabled: false\n\
+         cluster.routing.allocation.disk.threshold_enabled: false\n",
+        data = paths.search_data().display(),
+        logs = paths.logs_dir().join("search").display(),
+        port = st.search_port,
+    );
+    fs::write(conf.join("elasticsearch.yml"), yml)?;
+    fs::create_dir_all(paths.logs_dir().join("search"))?;
+    Ok(())
+}
+
+/// Magento and many plugins need these two analysis plugins. Installed once per download.
+fn ensure_search_plugins(paths: &Paths, r: &Runner) {
+    let home = components::Component::Search.dir(paths);
+    let marker = home.join(".devhost-plugins");
+    if r.dry_run || marker.exists() {
+        return;
+    }
+    let bin = components::search_bin(paths, "elasticsearch-plugin");
+    let conf = s(&paths.search_conf());
+    let env = vec![("ES_PATH_CONF".to_string(), conf)];
+    println!("Adding the search engine's language plugins (analysis-icu, analysis-phonetic)...");
+    match r.run_quiet_env(&s(&bin), &["install", "--batch", "analysis-icu", "analysis-phonetic"], &env) {
+        Ok(()) => {
+            let _ = fs::write(&marker, "");
+        }
+        Err(e) => println!("Could not add the language plugins ({e:#}). Magento needs them; WordPress usually does not."),
+    }
+}
+
+fn ensure_search(paths: &Paths, r: &Runner) -> Result<()> {
+    let st = Settings::load(paths);
+    if !st.search_enabled {
+        return Ok(());
+    }
+    components::ensure(paths, r, &[components::Component::Search])?;
+    if proc::is_running(paths, SEARCH) {
+        return Ok(());
+    }
+    write_search_config(paths, &st)?;
+    ensure_search_plugins(paths, r);
+    let env = vec![("ES_PATH_CONF".to_string(), s(&paths.search_conf()))];
+    proc::start(r, paths, SEARCH, &components::search_bin(paths, "elasticsearch"), &[], &env)?;
+    // The program is a script: keep only the pid so DevHost does not mistake it for another program.
+    if !r.dry_run {
+        if let Ok(text) = fs::read_to_string(paths.pid_file(SEARCH)) {
+            if let Some(pid) = text.split_whitespace().next() {
+                let _ = fs::write(paths.pid_file(SEARCH), pid);
+            }
+        }
+    }
+    let port = st.search_port;
+    proc::wait_until(r, "The search engine", 180, || search_ready(r, port))
+        .map_err(|e| anyhow::anyhow!("{e}{}", log_tail(paths, "search")))
+}
+
+/// What the Search page shows.
+#[derive(Debug, Clone, Serialize)]
+pub struct SearchView {
+    pub enabled: bool,
+    pub running: bool,
+    pub installed: bool,
+    pub version: Option<String>,
+    pub major: String,
+    pub port: u16,
+    pub heap_mb: u32,
+    pub url: String,
+    pub sites: Vec<SearchSite>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SearchSite {
+    pub name: String,
+    pub domain: String,
+    pub on: bool,
+    pub prefix: String,
+}
+
+pub fn search_view(paths: &Paths) -> SearchView {
+    let st = Settings::load(paths);
+    let reg = Registry::load(paths).unwrap_or_default();
+    SearchView {
+        enabled: st.search_enabled,
+        running: proc::is_running(paths, SEARCH),
+        installed: components::Component::Search.installed(paths),
+        version: components::Component::Search.version(paths),
+        major: st.search_version.clone(),
+        port: st.search_port,
+        heap_mb: st.search_heap_mb,
+        url: format!("http://127.0.0.1:{}", st.search_port),
+        sites: reg
+            .sites
+            .values()
+            .map(|e| SearchSite {
+                name: e.name.clone(),
+                domain: e.domain.clone(),
+                on: e.search,
+                prefix: format!("{}_", e.name.replace('-', "_")),
+            })
+            .collect(),
+    }
+}
+
+/// Switch the search engine on or off. Off stops it; sites stop receiving its address.
+pub fn set_search_enabled(paths: &Paths, r: &Runner, on: bool) -> Result<()> {
+    let mut st = Settings::load(paths);
+    st.search_enabled = on;
+    save_settings(paths, r, &st)?;
+    if on {
+        ensure_search(paths, r)?;
+    } else {
+        proc::stop(r, paths, SEARCH)?;
+    }
+    refresh_search_sites(paths, r)
+}
+
+/// Change version ("8" or "7"), port or memory. Restarts the engine if it is running.
+/// A different version needs a new download, and the old data is not compatible: it is moved aside.
+pub fn set_search_options(paths: &Paths, r: &Runner, major: &str, port: u16, heap_mb: u32) -> Result<()> {
+    if major != "8" && major != "7" {
+        bail!("choose Elasticsearch 8 or 7");
+    }
+    if port < 1024 {
+        bail!("pick a port of 1024 or higher");
+    }
+    if !(256..=8192).contains(&heap_mb) {
+        bail!("memory must be between 256 and 8192 MB");
+    }
+    let old = Settings::load(paths);
+    if port != old.search_port {
+        if let Some(name) = port_busy(paths, port) {
+            bail!("port {port} is used by '{name}'");
+        }
+    }
+    let was_running = proc::is_running(paths, SEARCH);
+    if was_running {
+        proc::stop(r, paths, SEARCH)?;
+    }
+    let mut st = old.clone();
+    st.search_port = port;
+    st.search_heap_mb = heap_mb;
+    if st.search_version != major {
+        st.search_version = major.to_string();
+        let dir = components::Component::Search.dir(paths);
+        let _ = fs::remove_dir_all(&dir);
+        if paths.search_data().exists() {
+            let aside = paths.search_dir().join(format!("data-v{}", old.search_version));
+            let _ = fs::remove_dir_all(&aside);
+            let _ = fs::rename(paths.search_data(), aside);
+        }
+    }
+    save_settings(paths, r, &st)?;
+    if st.search_enabled && (was_running || st.search_version != old.search_version) {
+        ensure_search(paths, r)?;
+    }
+    refresh_search_sites(paths, r)
+}
+
+/// Rewrite the Apache files of running sites so the search address matches the settings.
+fn refresh_search_sites(paths: &Paths, r: &Runner) -> Result<()> {
+    let reg = Registry::load(paths)?;
+    for e in reg.sites.values().filter(|e| e.search && paths.enabled_file(&e.name).exists()) {
+        let _ = start_site(paths, r, &e.root);
+    }
+    Ok(())
+}
+
+/// Turn the search engine on or off for one site. Turning it on also switches the engine on.
+/// The choice is saved in the project's devhost.yaml, so it survives moving the project.
+pub fn set_site_search(paths: &Paths, r: &Runner, name: &str, on: bool) -> Result<()> {
+    let reg = Registry::load(paths)?;
+    let Some(entry) = reg.sites.get(name) else { bail!("no site named '{name}'") };
+    let root = entry.root.clone();
+    let file = root.join(CONFIG_FILE);
+    let mut cfg = SiteConfig::load(&file)?;
+    cfg.search = on;
+    cfg.save(&file)?;
+    if on && !search_enabled(paths) {
+        set_search_enabled(paths, r, true)?;
+    }
+    if paths.enabled_file(name).exists() {
+        start_site(paths, r, &root)?;
+    } else {
+        let mut reg = Registry::load(paths)?;
+        if let Some(e) = reg.sites.get_mut(name) {
+            e.search = on;
+        }
+        reg.save(paths)?;
+    }
+    Ok(())
+}
+
+/// Delete every index that starts with the site's prefix (and nothing else).
+pub fn clear_site_indexes(paths: &Paths, r: &Runner, name: &str) -> Result<String> {
+    let st = Settings::load(paths);
+    if !proc::is_running(paths, SEARCH) {
+        bail!("the search engine is not running");
+    }
+    let prefix = format!("{}_", name.replace('-', "_"));
+    let base = format!("http://127.0.0.1:{}", st.search_port);
+    let list = r.output("curl", &["-sf", "--max-time", "10", &format!("{base}/_cat/indices/{prefix}*?h=index")])?;
+    let names: Vec<&str> = list.split_whitespace().filter(|n| n.starts_with(&prefix)).collect();
+    for n in &names {
+        r.run_quiet("curl", &["-sf", "--max-time", "30", "-X", "DELETE", &format!("{base}/{n}")])?;
+    }
+    Ok(format!("Deleted {} index(es) starting with {prefix}", names.len()))
+}
+
+// ---------- PHP ----------
+
+fn ca_bundle_if_any(paths: &Paths) -> Option<PathBuf> {
+    paths.ca_bundle().exists().then(|| paths.ca_bundle())
+}
+
+fn write_php_files(paths: &Paths, minor: &str) -> Result<()> {
+    fs::create_dir_all(paths.php_dir(minor))?;
+    fs::write(paths.php_fpm_conf(minor), render::php_fpm_conf(paths, minor))?;
+    fs::write(
+        paths.php_ini(minor),
+        render::php_ini(
+            paths,
+            minor,
+            mail_enabled(paths).then(|| components::mailpit_bin(paths)).as_deref(),
+            ca_bundle_if_any(paths).as_deref(),
+        ),
+    )?;
+    Ok(())
+}
+
+fn ensure_php(paths: &Paths, r: &Runner, minor: &str) -> Result<()> {
+    write_php_files(paths, minor)?;
+    let name = php_service(minor);
+    let args = vec![
+        "-y".to_string(),
+        s(&paths.php_fpm_conf(minor)),
+        "-c".to_string(),
+        s(&paths.php_ini(minor)),
+    ];
+    proc::start(r, paths, &name, &components::php_fpm_bin(paths, minor), &args, &[])?;
+    proc::wait_until(r, &format!("PHP {minor}"), 20, || {
+        proc::is_running(paths, &name) && paths.php_socket(minor).exists()
+    })
+    .map_err(|e| anyhow::anyhow!("{e}{}", log_tail(paths, &name)))
+}
+
+fn running_php(paths: &Paths) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(rd) = fs::read_dir(paths.run_dir()) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if let Some(stem) = name.strip_suffix(".pid") {
+                if let Some(minor) = stem.strip_prefix("php-") {
+                    if proc::is_running(paths, stem) {
+                        out.push(minor.to_string());
+                    }
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+fn enabled_sites(paths: &Paths) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(rd) = fs::read_dir(paths.enabled_dir()) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if let Some(site) = name.strip_suffix(".conf") {
+                if true {
+                    out.push(site.to_string());
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Stop PHP versions that no running site uses any more.
+fn prune_php(paths: &Paths, r: &Runner) -> Result<()> {
+    let reg = Registry::load(paths).unwrap_or_default();
+    let in_use: Vec<String> = enabled_sites(paths)
+        .iter()
+        .filter_map(|n| reg.sites.get(n).map(|e| e.php.clone()))
+        .collect();
+    for minor in running_php(paths) {
+        if !in_use.contains(&minor) {
+            proc::stop(r, paths, &php_service(&minor))?;
+            let _ = fs::remove_file(paths.php_socket(&minor));
+        }
+    }
+    Ok(())
+}
+
+// ---------- web server and certificates ----------
+
+fn tcp_open(port: u16) -> bool {
+    let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+    TcpStream::connect_timeout(&addr, Duration::from_millis(400)).is_ok()
+}
+
+/// The Apache DevHost runs. In a dry run a missing Apache is not an error.
+fn find_apache(r: &Runner) -> Result<Apache> {
+    match apache::find() {
+        Some(a) => Ok(a),
+        None if r.dry_run => Ok(Apache {
+            bin: PathBuf::from("/usr/sbin/httpd"),
+            modules: PathBuf::from("/usr/libexec/apache2"),
+            source: "macOS".into(),
+        }),
+        None => bail!("{}", apache::MISSING_HELP),
+    }
+}
+
+pub fn apache_settings(paths: &Paths) -> ApacheSettings {
+    ApacheSettings::load(&paths.apache_settings_file())
+}
+
+/// Write Apache's config and check that Apache accepts it. Apache stops serving if it reloads
+/// a broken file, so nothing is reloaded before this passes.
+fn write_apache_conf(paths: &Paths, r: &Runner, ap: &Apache) -> Result<()> {
+    let (http, https) = web_ports();
+    let settings = apache_settings(paths);
+    fs::create_dir_all(paths.apache_dir().join("empty"))?;
+    if !paths.apache_dir().join("mime.types").exists() {
+        fs::write(paths.apache_dir().join("mime.types"), render::MIME_TYPES)?;
+    }
+    if let Some(dir) = paths.apache_error_log(&settings).parent() {
+        fs::create_dir_all(dir).with_context(|| format!("could not create the log folder {}", dir.display()))?;
+    }
+    fs::write(paths.httpd_conf(), render::httpd_conf(paths, ap, &settings, http, https))?;
+    r.run_quiet(&s(&ap.bin), &["-t", "-f", &s(&paths.httpd_conf())])
+        .with_context(|| "Apache rejected the configuration")
+}
+
+/// Start Apache, or make the running one load the new site list and settings.
+fn apache_up(paths: &Paths, r: &Runner) -> Result<()> {
+    let (http, https) = web_ports();
+    let ap = find_apache(r)?;
+    write_apache_conf(paths, r, &ap)?;
+    let conf = s(&paths.httpd_conf());
+    if proc::is_running(paths, APACHE) {
+        proc::reload_graceful_apache(paths, APACHE);
+        return Ok(());
+    }
+    let args: Vec<String> = ["-f", &conf, "-D", "FOREGROUND"].iter().map(|x| x.to_string()).collect();
+    proc::start(r, paths, APACHE, &ap.bin, &args, &[])?;
+    proc::wait_until(r, "The web server", 20, || {
+        if !proc::is_running(paths, APACHE) {
+            return false;
+        }
+        tcp_open(http)
+    })
+    .map_err(|e| {
+        let hint = if proc::is_running(paths, APACHE) {
+            String::new()
+        } else {
+            format!(
+                ". Ports {http} and {https} may be in use by MAMP, Valet, Herd or another Apache. Quit them and try again"
+            )
+        };
+        anyhow::anyhow!("{e}{hint}{}", log_tail(paths, APACHE))
+    })
+}
+
+fn file_signature(path: &Path) -> Option<String> {
+    use std::hash::{Hash, Hasher};
+    let bytes = fs::read(path).ok()?;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut h);
+    Some(format!("{:016x}", h.finish()))
+}
+
+/// Make the browser trust the certificates DevHost makes. macOS asks for your password once.
+fn trust_ca(paths: &Paths, r: &Runner) -> Result<()> {
+    if r.dry_run {
+        println!("$ security add-trusted-cert -r trustRoot -k login.keychain-db {}", paths.ca_cert().display());
+        return Ok(());
+    }
+    let crt = paths.ca_cert();
+    if !cfg!(target_os = "macos") {
+        return Ok(());
+    }
+    let sig = file_signature(&crt).unwrap_or_default();
+    if fs::read_to_string(paths.trust_marker()).map(|m| m.trim() == sig).unwrap_or(false) {
+        return Ok(());
+    }
+    println!("Trusting DevHost's certificate authority (macOS may ask for your password)...");
+    let keychain = format!("{}/Library/Keychains/login.keychain-db", env::var("HOME").unwrap_or_default());
+    r.run_quiet("security", &["add-trusted-cert", "-r", "trustRoot", "-k", &keychain, &s(&crt)])
+        .context("the certificate was not trusted. Sites will work, but the browser will show a warning until you allow it")?;
+    fs::write(paths.trust_marker(), sig)?;
+    Ok(())
+}
+
+/// System certificates plus DevHost's own, so PHP can call https://mysite.local itself
+/// (WordPress does this for its scheduled tasks and site health checks).
+/// Returns true if the bundle changed.
+fn refresh_ca_bundle(paths: &Paths) -> bool {
+    let root = paths.ca_cert();
+    let Ok(mine) = fs::read_to_string(&root) else { return false };
+    let system = ["/etc/ssl/cert.pem", "/etc/ssl/certs/ca-certificates.crt"]
+        .iter()
+        .find_map(|p| fs::read_to_string(p).ok())
+        .unwrap_or_default();
+    let bundle = format!("{system}\n{mine}");
+    if fs::read_to_string(paths.ca_bundle()).map(|b| b == bundle).unwrap_or(false) {
+        return false;
+    }
+    fs::write(paths.ca_bundle(), bundle).is_ok()
+}
+
+// ---------- sites ----------
+
+/// Add a site (or bring it up to date) and start it.
+pub fn start_site(paths: &Paths, r: &Runner, root: &Path) -> Result<SiteConfig> {
+    let cfg = load_site(root)?;
+    let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    paths.ensure_dirs()?;
+
+    components::ensure(paths, r, &needed_for(&cfg))?;
+
+    let mut reg = Registry::load(paths)?;
+    reg.register(&cfg, &root)?;
+    reg.save(paths)?;
+    sync_hosts(r, &reg)?;
+
+    ensure_mail(paths, r)?;
+    ensure_db(paths, r)?;
+    ensure_search(paths, r)?;
+    create_database(paths, r, &cfg)?;
+
+    let (http, https) = web_ports();
+    if cfg.https {
+        tls::ensure_ca(paths, r)?;
+        tls::ensure_site_cert(paths, r, &cfg.domain, &cfg.aliases)?;
+    }
+    fs::create_dir_all(paths.php_socket(&cfg.php).parent().unwrap_or(Path::new("/tmp")))?;
+    fs::write(paths.enabled_file(&cfg.name), render::site_block(paths, &cfg, &root, http, https))?;
+    apache_up(paths, r)?;
+
+    if cfg.https {
+        trust_ca(paths, r)?;
+        if refresh_ca_bundle(paths) {
+            for minor in running_php(paths) {
+                write_php_files(paths, &minor)?;
+                proc::reload_graceful(paths, &php_service(&minor));
+            }
+        }
+    }
+    ensure_php(paths, r, &cfg.php)?;
+    prune_php(paths, r)?;
+    Ok(cfg)
+}
+
+/// Make sure every registered domain points at this Mac.
+pub fn sync_hosts(r: &Runner, reg: &Registry) -> Result<()> {
+    let path = hosts_path();
+    let existing = fs::read_to_string(&path).unwrap_or_default();
+    let updated = hosts::apply(&existing, &reg.domains());
+    if updated == existing {
+        return Ok(());
+    }
+    if env::var_os("DEVHOST_HOSTS_FILE").is_some() {
+        fs::write(&path, updated)?;
+        return Ok(());
+    }
+    if !r.dry_run {
+        println!("Updating {} (your password may be needed)...", path.display());
+    }
+    r.write_privileged(&path, &updated)
+}
+
+fn disable_site(paths: &Paths, r: &Runner, name: &str) -> Result<()> {
+    let _ = fs::remove_file(paths.enabled_file(name));
+    if enabled_sites(paths).is_empty() {
+        proc::stop(r, paths, APACHE)?;
+    } else if proc::is_running(paths, APACHE) {
+        apache_up(paths, r)?;
+    }
+    prune_php(paths, r)
+}
+
+pub fn stop_site(paths: &Paths, r: &Runner, name: &str) -> Result<()> {
+    disable_site(paths, r, name)
+}
+
+/// Stop every site and every background program DevHost started.
+pub fn shutdown_all(paths: &Paths, r: &Runner) -> Result<()> {
+    for name in enabled_sites(paths) {
+        let _ = fs::remove_file(paths.enabled_file(&name));
+    }
+    proc::stop(r, paths, APACHE)?;
+    for minor in running_php(paths) {
+        proc::stop(r, paths, &php_service(&minor))?;
+        let _ = fs::remove_file(paths.php_socket(&minor));
+    }
+    proc::stop(r, paths, MAILPIT)?;
+    proc::stop(r, paths, SEARCH)?;
+    proc::stop(r, paths, MYSQL)?;
+    Ok(())
+}
+
+pub fn stop_all(paths: &Paths, r: &Runner) -> Result<Vec<String>> {
+    let reg = Registry::load(paths)?;
+    let names: Vec<String> = reg.sites.keys().cloned().collect();
+    shutdown_all(paths, r)?;
+    Ok(names)
+}
+
+/// Stop a site and forget it (its files and database are kept).
+pub fn remove_site(paths: &Paths, r: &Runner, name: &str) -> Result<()> {
+    let mut reg = Registry::load(paths)?;
+    if !reg.sites.contains_key(name) {
+        bail!("no site named '{name}'");
+    }
+    disable_site(paths, r, name)?;
+    reg.remove(name);
+    reg.save(paths)?;
+    sync_hosts(r, &reg)?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SiteStatus {
+    pub name: String,
+    pub domain: String,
+    pub url: String,
+    pub php: String,
+    pub https: bool,
+    pub folder: String,
+    pub database: String,
+    pub aliases: Vec<String>,
+    pub running: bool,
+    pub search: bool,
+}
+
+pub fn list_sites(paths: &Paths, _r: &Runner) -> Result<Vec<SiteStatus>> {
+    let reg = Registry::load(paths)?;
+    let web = proc::is_running(paths, APACHE);
+    Ok(reg
+        .sites
+        .values()
+        .map(|e| {
+            let port_note = |https: bool| {
+                let (h, hs) = web_ports();
+                match (https, h, hs) {
+                    (true, _, 443) | (false, 80, _) => String::new(),
+                    (true, _, p) => format!(":{p}"),
+                    (false, p, _) => format!(":{p}"),
+                }
+            };
+            SiteStatus {
+                name: e.name.clone(),
+                domain: e.domain.clone(),
+                url: format!("{}://{}{}", if e.https { "https" } else { "http" }, e.domain, port_note(e.https)),
+                php: e.php.clone(),
+                https: e.https,
+                folder: e.root.to_string_lossy().into_owned(),
+                database: load_site(&e.root)
+                    .map(|c| c.db_name())
+                    .unwrap_or_else(|_| format!("{}_db", e.name.replace('-', "_"))),
+                aliases: e.aliases.clone(),
+                running: web && paths.enabled_file(&e.name).exists(),
+                search: e.search,
+            }
+        })
+        .collect())
+}
+
+/// Switch a site to another PHP version and restart it.
+pub fn set_php(paths: &Paths, r: &Runner, root: &Path, version: &str) -> Result<SiteConfig> {
+    if !SUPPORTED_PHP.contains(&version) {
+        bail!("PHP {version} is not available. Choose one of: {}", SUPPORTED_PHP.join(", "));
+    }
+    let mut cfg = load_site(root)?;
+    cfg.php = version.to_string();
+    cfg.save(&root.join(CONFIG_FILE))?;
+    start_site(paths, r, root)
+}
+
+// ---------- aliases (extra addresses for one site) ----------
+
+/// Apply a changed address list without going through a full start: no MySQL, PHP or
+/// search checks, only what the addresses touch (config, /etc/hosts, certificate, Apache).
+fn apply_addresses(paths: &Paths, r: &Runner, root: &Path, cfg: &SiteConfig) -> Result<()> {
+    let mut reg = Registry::load(paths)?;
+    reg.register(cfg, root)?; // refuses an address another site uses
+    reg.save(paths)?;
+    sync_hosts(r, &reg)?;
+    if cfg.https {
+        tls::ensure_ca(paths, r)?;
+        tls::ensure_site_cert(paths, r, &cfg.domain, &cfg.aliases)?;
+    }
+    // A stopped site stays stopped: it picks the new addresses up when it starts.
+    if paths.enabled_file(&cfg.name).exists() {
+        let (http, https) = web_ports();
+        fs::write(paths.enabled_file(&cfg.name), render::site_block(paths, cfg, root, http, https))?;
+        apache_up(paths, r)?;
+    }
+    Ok(())
+}
+
+fn split_addresses(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for a in text.split(|c: char| c.is_whitespace() || c == ',' || c == ';') {
+        let a = a.trim().trim_start_matches("https://").trim_start_matches("http://").trim_end_matches('/').to_lowercase();
+        if !a.is_empty() && !out.contains(&a) {
+            out.push(a);
+        }
+    }
+    out
+}
+
+/// Add one or more extra addresses to a site (separated by spaces, commas or new lines).
+/// Everything is done in one pass, so /etc/hosts asks for the password once.
+pub fn add_alias(paths: &Paths, r: &Runner, name: &str, addresses: &str) -> Result<SiteConfig> {
+    let new = split_addresses(addresses);
+    if new.is_empty() {
+        bail!("type an address such as kbwfinancial.local");
+    }
+    let root = site_root(paths, name)?;
+    let file = root.join(CONFIG_FILE);
+    let mut cfg = SiteConfig::load(&file)?;
+    for a in &new {
+        if cfg.aliases.contains(a) {
+            bail!("{a} is already an alias of {name}");
+        }
+    }
+    cfg.aliases.extend(new);
+    cfg.validate()?;
+    apply_addresses(paths, r, &root, &cfg)?;
+    cfg.save(&file)?;
+    Ok(cfg)
+}
+
+/// Remove an extra address from a site.
+pub fn remove_alias(paths: &Paths, r: &Runner, name: &str, alias: &str) -> Result<SiteConfig> {
+    let root = site_root(paths, name)?;
+    let file = root.join(CONFIG_FILE);
+    let mut cfg = SiteConfig::load(&file)?;
+    let before = cfg.aliases.len();
+    cfg.aliases.retain(|a| a != alias);
+    if cfg.aliases.len() == before {
+        bail!("{alias} is not an alias of {name}");
+    }
+    apply_addresses(paths, r, &root, &cfg)?;
+    cfg.save(&file)?;
+    Ok(cfg)
+}
+
+// ---------- database tools ----------
+
+pub fn db_info(cfg: &SiteConfig) -> String {
+    let st = Paths::discover().map(|p| Settings::load(&p)).unwrap_or_default();
+    format!(
+        "Database:  {db}\nUser:      {DB_USER}\nPassword:  {pw}\nHost:      127.0.0.1  (or localhost)\nPort:      {port}\nIn wp-config.php: DB_HOST 'localhost' or '127.0.0.1'",
+        db = cfg.db_name(),
+        pw = st.mysql_password,
+        port = st.mysql_port,
+    )
+}
+
+pub fn db_import(paths: &Paths, r: &Runner, cfg: &SiteConfig, file: &Path) -> Result<()> {
+    db_import_to(paths, r, &cfg.db_name(), file)
+}
+
+pub fn db_export(paths: &Paths, r: &Runner, cfg: &SiteConfig, file: &Path) -> Result<()> {
+    db_export_from(paths, r, &cfg.db_name(), file)
+}
+
+const SYSTEM_DBS: [&str; 4] = ["information_schema", "performance_schema", "mysql", "sys"];
+
+/// A database name that is safe to put inside backticks in SQL.
+fn check_db_name(db: &str) -> Result<()> {
+    if db.is_empty() || db.len() > 64 || db.chars().any(|c| c == '`' || c == '\\' || c == '/' || c.is_control()) {
+        bail!("'{db}' is not a valid database name");
+    }
+    if SYSTEM_DBS.contains(&db.to_lowercase().as_str()) {
+        bail!("'{db}' is a MySQL system database");
+    }
+    Ok(())
+}
+
+/// Import a .sql file into the named database (created if it does not exist).
+pub fn db_import_to(paths: &Paths, r: &Runner, db: &str, file: &Path) -> Result<()> {
+    check_db_name(db)?;
+    if !r.dry_run && !file.exists() {
+        bail!("{} does not exist", file.display());
+    }
+    components::ensure(paths, r, &[Component::Mysql])?;
+    ensure_db(paths, r)?;
+    mysql_exec(paths, r, &format!("CREATE DATABASE IF NOT EXISTS `{db}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"), true)?;
+    let sock = s(&paths.mysql_socket());
+    let mut args = mysql_args(paths, true, &sock);
+    args.push(db.to_string());
+    let refs: Vec<&str> = args.iter().map(|x| x.as_str()).collect();
+    r.run_sql_file(&s(&components::mysql_bin(paths, "mysql")), &refs, file)
+}
+
+pub fn db_export_from(paths: &Paths, r: &Runner, db: &str, file: &Path) -> Result<()> {
+    check_db_name(db)?;
+    components::ensure(paths, r, &[Component::Mysql])?;
+    ensure_db(paths, r)?;
+    let sock = s(&paths.mysql_socket());
+    let mut args = mysql_args(paths, true, &sock);
+    args.push(db.to_string());
+    let refs: Vec<&str> = args.iter().map(|x| x.as_str()).collect();
+    r.run_to_file(&s(&components::mysql_bin(paths, "mysqldump")), &refs, file)
+}
+
+/// One database on the MySQL server.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct DbEntry {
+    pub name: String,
+    pub tables: u32,
+    pub mb: f64,
+    /// The site that uses this database, if any.
+    pub site: Option<String>,
+}
+
+/// Parse `name<TAB>tables<TAB>mb` lines from the mysql client.
+pub fn parse_db_rows(text: &str) -> Vec<DbEntry> {
+    text.lines()
+        .filter_map(|l| {
+            let mut p = l.split('\t');
+            let name = p.next()?.trim().to_string();
+            if name.is_empty() {
+                return None;
+            }
+            let tables = p.next()?.trim().parse().ok()?;
+            let mb = p.next()?.trim().parse().unwrap_or(0.0);
+            Some(DbEntry { name, tables, mb, site: None })
+        })
+        .collect()
+}
+
+/// Every database on the server (not MySQL's own), with the site that uses each one.
+pub fn list_databases(paths: &Paths, r: &Runner) -> Result<Vec<DbEntry>> {
+    if !proc::is_running(paths, MYSQL) {
+        bail!("MySQL is not running. Press Start services first");
+    }
+    let sock = s(&paths.mysql_socket());
+    let mut args = mysql_args(paths, true, &sock);
+    args.extend(["-N".into(), "-B".into(), "-e".into(), "SELECT s.schema_name, COUNT(t.table_name), COALESCE(ROUND(SUM(t.data_length + t.index_length) / 1048576, 1), 0) \
+        FROM information_schema.schemata s LEFT JOIN information_schema.tables t ON t.table_schema = s.schema_name \
+        WHERE s.schema_name NOT IN ('information_schema','performance_schema','mysql','sys') GROUP BY s.schema_name ORDER BY s.schema_name".into()]);
+    let refs: Vec<&str> = args.iter().map(|x| x.as_str()).collect();
+    let text = r.output(&s(&components::mysql_bin(paths, "mysql")), &refs)?;
+    let mut rows = parse_db_rows(&text);
+    let reg = Registry::load(paths).unwrap_or_default();
+    for e in reg.sites.values() {
+        let db = load_site(&e.root).map(|c| c.db_name()).unwrap_or_else(|_| format!("{}_db", e.name.replace('-', "_")));
+        for row in rows.iter_mut().filter(|d| d.name == db) {
+            row.site = Some(e.name.clone());
+        }
+    }
+    Ok(rows)
+}
+
+/// Delete a database and everything in it. Cannot be undone.
+pub fn drop_database(paths: &Paths, r: &Runner, db: &str) -> Result<()> {
+    check_db_name(db)?;
+    if !proc::is_running(paths, MYSQL) {
+        bail!("MySQL is not running. Press Start services first");
+    }
+    mysql_exec(paths, r, &format!("DROP DATABASE `{db}`"), true)
+}
+
+/// Make a site use another database (`None`: back to `<name>_db`). The database is created if it is missing.
+pub fn set_site_database(paths: &Paths, r: &Runner, name: &str, db: Option<&str>) -> Result<SiteConfig> {
+    let root = site_root(paths, name)?;
+    let file = root.join(CONFIG_FILE);
+    let mut cfg = SiteConfig::load(&file)?;
+    cfg.database = match db.map(str::trim).filter(|d| !d.is_empty()) {
+        Some(d) => {
+            check_db_name(d)?;
+            if !d.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                // SiteConfig::validate only allows letters, digits and underscores
+                bail!("a site can only use a database named with letters, digits and underscores. Rename '{d}' first");
+            }
+            Some(d.to_string())
+        }
+        None => None,
+    };
+    cfg.validate()?;
+    cfg.save(&file)?;
+    if !skip_db() && proc::is_running(paths, MYSQL) {
+        create_database(paths, r, &cfg)?;
+    }
+    Ok(cfg)
+}
+
+/// Run WP-CLI for the site with the site's PHP version.
+pub fn wp(paths: &Paths, r: &Runner, root: &Path, cfg: &SiteConfig, args: &[String]) -> Result<()> {
+    components::ensure(paths, r, &[Component::WpCli, Component::Php(cfg.php.clone()), Component::Mysql])?;
+    ensure_db(paths, r)?;
+    write_php_files(paths, &cfg.php)?;
+    let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let wp_root = match cfg.docroot_clean().as_str() {
+        "" => root.clone(),
+        d => root.join(d),
+    };
+    let php = s(&components::php_cli_bin(paths, &cfg.php));
+    let ini = s(&paths.php_ini(&cfg.php));
+    let phar = s(&components::wpcli_phar(paths));
+    let path_arg = format!("--path={}", wp_root.display());
+    let mut cmd: Vec<&str> = vec!["-c", &ini, &phar, &path_arg];
+    cmd.extend(args.iter().map(|a| a.as_str()));
+    r.run(&php, &cmd)
+}
+
+pub fn open_url(r: &Runner, cfg: &SiteConfig) -> Result<()> {
+    r.run("open", &[&cfg.url()])
+}
+
+// ---------- doctor ----------
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Check {
+    pub label: String,
+    pub ok: bool,
+    pub hint: String,
+}
+
+/// Name of the program listening on `port`, if any (needs `lsof`, which macOS has).
+fn port_owner(port: u16) -> Option<(i32, String)> {
+    let out = Command::new("lsof")
+        .args(["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-Fpc"])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut pid = None;
+    for line in text.lines() {
+        if let Some(p) = line.strip_prefix('p') {
+            pid = p.parse::<i32>().ok();
+        } else if let (Some(c), Some(p)) = (line.strip_prefix('c'), pid) {
+            return Some((p, c.to_string()));
+        }
+    }
+    None
+}
+
+fn port_check(paths: &Paths, port: u16, label: &str) -> Check {
+    let ours = |pid: i32| {
+        ["apache", "mysql", "mailpit", "search"].iter().any(|n| {
+            fs::read_to_string(paths.pid_file(n)).ok().and_then(|t| t.split_whitespace().next().and_then(|p| p.parse::<i32>().ok())) == Some(pid)
+        })
+    };
+    match port_owner(port) {
+        Some((pid, name)) if !ours(pid) => Check {
+            label: label.to_string(),
+            ok: false,
+            hint: format!("Port {port} is used by '{name}'. Quit it (MAMP, Valet, Herd, Apache or another MySQL) and try again"),
+        },
+        _ => Check { label: label.to_string(), ok: true, hint: String::new() },
+    }
+}
+
+/// Quick health check of everything DevHost depends on.
+pub fn doctor(paths: &Paths, _r: &Runner) -> Vec<Check> {
+    let mut out = Vec::new();
+    let missing: Vec<String> = core_set()
+        .iter()
+        .filter(|c| !c.installed(paths))
+        .map(|c| c.label())
+        .collect();
+    out.push(Check {
+        label: "Programs are downloaded (web server, PHP, database, mail)".into(),
+        ok: missing.is_empty(),
+        hint: format!("Still to download: {}. Run `devhost setup`", missing.join(", ")),
+    });
+    let found = apache::find();
+    out.push(Check {
+        label: match &found {
+            Some(a) => format!("Apache found ({})", a.source),
+            None => "Apache found".into(),
+        },
+        ok: found.is_some(),
+        hint: apache::MISSING_HELP.into(),
+    });
+    let (http, https) = web_ports();
+    if !proc::is_running(paths, APACHE) {
+        out.push(port_check(paths, http, &format!("Port {http} is free for the web server")));
+        out.push(port_check(paths, https, &format!("Port {https} is free for the web server")));
+    }
+    if !proc::is_running(paths, MYSQL) && !skip_db() {
+        let mp = mysql_port(paths);
+        out.push(port_check(paths, mp, &format!("Port {mp} is free for the database")));
+    }
+    let st = Settings::load(paths);
+    if st.search_enabled {
+        out.push(Check {
+            label: "Search engine (Elasticsearch) is downloaded".into(),
+            ok: Component::Search.installed(paths),
+            hint: "It downloads the next time you press Start services".into(),
+        });
+        if !proc::is_running(paths, SEARCH) {
+            out.push(port_check(paths, st.search_port, &format!("Port {} is free for the search engine", st.search_port)));
+        }
+    }
+    let reg = Registry::load(paths).unwrap_or_default();
+    let hosts_text = fs::read_to_string(hosts_path()).unwrap_or_default();
+    let missing: Vec<String> = reg
+        .domains()
+        .into_iter()
+        .filter(|d| !hosts_text.contains(&format!("127.0.0.1 {d}")))
+        .collect();
+    out.push(Check {
+        label: "Site domains are in /etc/hosts".into(),
+        ok: missing.is_empty(),
+        hint: format!("Missing: {}. Run `devhost hosts sync`", missing.join(", ")),
+    });
+    if reg.sites.values().any(|e| e.https) && cfg!(target_os = "macos") {
+        let trusted = paths.trust_marker().exists();
+        out.push(Check {
+            label: "Browser trusts DevHost's certificates (HTTPS)".into(),
+            ok: trusted,
+            hint: "Start an HTTPS site and allow the macOS password prompt. In Firefox, turn on security.enterprise_roots.enabled".into(),
+        });
+    }
+    out
+}
+
+pub fn hosts_sync(paths: &Paths, r: &Runner) -> Result<()> {
+    let reg = Registry::load(paths)?;
+    sync_hosts(r, &reg)
+}
+
+/// Options for creating a new site (the app's "Add site" form).
+#[derive(Debug, Clone)]
+pub struct NewSite {
+    pub folder: PathBuf,
+    pub name: Option<String>,
+    pub domain: Option<String>,
+    pub php: String,
+    pub docroot: String,
+    pub https: bool,
+    /// Use this existing database instead of `<name>_db`.
+    pub database: Option<String>,
+}
+
+/// Create `devhost.yaml` in a project folder. If the folder already has one, it is kept.
+/// Returns the config and whether a new file was written.
+pub fn init_site(new: &NewSite, force: bool) -> Result<(SiteConfig, bool)> {
+    use crate::config::slugify;
+    if !new.folder.is_dir() {
+        bail!("{} is not a folder", new.folder.display());
+    }
+    let file = new.folder.join(CONFIG_FILE);
+    if file.exists() && !force {
+        return Ok((SiteConfig::load(&file)?, false));
+    }
+    let folder_name = new
+        .folder
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let name = match new.name.as_deref().map(str::trim) {
+        Some(n) if !n.is_empty() => n.to_string(),
+        _ => slugify(&folder_name),
+    };
+    let domain = match new.domain.as_deref().map(str::trim) {
+        Some(d) if !d.is_empty() => d.to_string(),
+        _ => format!("{name}.local"),
+    };
+    let mut cfg = SiteConfig::new(&name, &domain, &new.php);
+    cfg.docroot = if new.docroot.trim().is_empty() { ".".into() } else { new.docroot.trim().to_string() };
+    cfg.https = new.https;
+    cfg.database = new.database.as_deref().map(str::trim).filter(|d| !d.is_empty()).map(str::to_string);
+    cfg.validate()?;
+    cfg.save(&file)?;
+    Ok((cfg, true))
+}
+
+/// Folder of a registered site.
+pub fn site_root(paths: &Paths, name: &str) -> Result<PathBuf> {
+    let reg = Registry::load(paths)?;
+    match reg.sites.get(name) {
+        Some(e) => Ok(e.root.clone()),
+        None => bail!("no site named '{name}'"),
+    }
+}
+
+/// Start a site that is already registered.
+pub fn start_site_named(paths: &Paths, r: &Runner, name: &str) -> Result<SiteConfig> {
+    let root = site_root(paths, name)?;
+    start_site(paths, r, &root)
+}
+
+/// Switch a registered site to another PHP version and restart it.
+pub fn set_php_named(paths: &Paths, r: &Runner, name: &str, version: &str) -> Result<SiteConfig> {
+    let root = site_root(paths, name)?;
+    set_php(paths, r, &root, version)
+}
+
+/// What happened when the services were started.
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct StartReport {
+    pub started: Vec<String>,
+    /// Sites that could not start, as "name: reason".
+    pub failed: Vec<String>,
+}
+
+/// Start everything: web server, PHP, database, mail catcher, and every registered site.
+/// One site failing (for example a folder that was moved) does not stop the others.
+pub fn start_services(paths: &Paths, r: &Runner) -> Result<StartReport> {
+    paths.ensure_dirs()?;
+    components::ensure(paths, r, &core_set())?;
+    ensure_mail(paths, r)?;
+    ensure_db(paths, r)?;
+    ensure_search(paths, r)?;
+    let reg = Registry::load(paths)?;
+    let roots: Vec<(String, PathBuf)> = reg.sites.values().map(|e| (e.name.clone(), e.root.clone())).collect();
+    Ok(start_sites(paths, r, &roots))
+}
+
+/// Start many sites in one pass. The shared work (programs, /etc/hosts, databases, the
+/// web server reload, the trust step) happens once instead of once per site, which is
+/// what makes "Start services" fast with dozens of sites. One site failing does not stop the others.
+fn start_sites(paths: &Paths, r: &Runner, sites: &[(String, PathBuf)]) -> StartReport {
+    let mut report = StartReport::default();
+    let mut ready: Vec<(SiteConfig, PathBuf)> = Vec::new();
+    for (name, root) in sites {
+        match load_site(root) {
+            Ok(cfg) => ready.push((cfg, fs::canonicalize(root).unwrap_or_else(|_| root.clone()))),
+            Err(e) => report.failed.push(format!("{name}: {e:#}")),
+        }
+    }
+    if ready.is_empty() {
+        return report;
+    }
+    let step = |label: &str, res: Result<()>, report: &mut StartReport| -> bool {
+        if let Err(e) = res {
+            report.failed.push(format!("{label}: {e:#}"));
+            false
+        } else {
+            true
+        }
+    };
+
+    // Programs every site needs, fetched once.
+    let mut needed: Vec<Component> = Vec::new();
+    for (cfg, _) in &ready {
+        for c in needed_for(cfg) {
+            if !needed.contains(&c) {
+                needed.push(c);
+            }
+        }
+    }
+    if !step("downloads", components::ensure(paths, r, &needed), &mut report) {
+        return report;
+    }
+
+    // Register every site and write /etc/hosts once (one password prompt).
+    let mut reg = Registry::load(paths).unwrap_or_default();
+    let mut ok: Vec<(SiteConfig, PathBuf)> = Vec::new();
+    for (cfg, root) in ready {
+        match reg.register(&cfg, &root) {
+            Ok(()) => ok.push((cfg, root)),
+            Err(e) => report.failed.push(format!("{}: {e:#}", cfg.name)),
+        }
+    }
+    if !step("registry", reg.save(paths), &mut report) || !step("/etc/hosts", sync_hosts(r, &reg), &mut report) {
+        return report;
+    }
+
+    // Databases: one statement for all of them.
+    if !skip_db() {
+        let sql: Vec<String> = ok
+            .iter()
+            .map(|(c, _)| format!("CREATE DATABASE IF NOT EXISTS `{}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci", c.db_name()))
+            .collect();
+        step("databases", mysql_exec(paths, r, &sql.join("; "), true), &mut report);
+    }
+
+    // Certificates and the Apache files for every site, then ONE Apache reload.
+    let (http, https) = web_ports();
+    if ok.iter().any(|(c, _)| c.https) {
+        step("certificate authority", tls::ensure_ca(paths, r).map(|_| ()), &mut report);
+    }
+    let mut written: Vec<(SiteConfig, PathBuf)> = Vec::new();
+    for (cfg, root) in ok {
+        let res: Result<()> = (|| {
+            if cfg.https {
+                tls::ensure_site_cert(paths, r, &cfg.domain, &cfg.aliases)?;
+            }
+            fs::create_dir_all(paths.php_socket(&cfg.php).parent().unwrap_or(Path::new("/tmp")))?;
+            fs::write(paths.enabled_file(&cfg.name), render::site_block(paths, &cfg, &root, http, https))?;
+            Ok(())
+        })();
+        match res {
+            Ok(()) => written.push((cfg, root)),
+            Err(e) => report.failed.push(format!("{}: {e:#}", cfg.name)),
+        }
+    }
+    if written.is_empty() {
+        return report;
+    }
+    if !step("web server", apache_up(paths, r), &mut report) {
+        return report;
+    }
+
+    if written.iter().any(|(c, _)| c.https) {
+        step("certificate trust", trust_ca(paths, r), &mut report);
+        if refresh_ca_bundle(paths) {
+            for minor in running_php(paths) {
+                let _ = write_php_files(paths, &minor);
+                proc::reload_graceful(paths, &php_service(&minor));
+            }
+        }
+    }
+
+    // One PHP process per version in use.
+    let mut versions: Vec<String> = Vec::new();
+    for (cfg, _) in &written {
+        if !versions.contains(&cfg.php) {
+            versions.push(cfg.php.clone());
+        }
+    }
+    let mut bad_php: Vec<String> = Vec::new();
+    for v in &versions {
+        if let Err(e) = ensure_php(paths, r, v) {
+            report.failed.push(format!("PHP {v}: {e:#}"));
+            bad_php.push(v.clone());
+        }
+    }
+    let _ = prune_php(paths, r);
+    for (cfg, _) in written {
+        if !bad_php.contains(&cfg.php) {
+            report.started.push(cfg.name);
+        }
+    }
+    report
+}
+
+/// Stop everything DevHost runs. Safe to call when nothing is running.
+pub fn stop_services(paths: &Paths, r: &Runner) -> Result<()> {
+    shutdown_all(paths, r)
+}
+
+/// True when every base program is downloaded.
+pub fn is_ready(paths: &Paths) -> bool {
+    all_installed(paths)
+}
+
+// ---------- Apache settings (modules and log file) ----------
+
+/// Every module this Apache has, with its on/off state.
+pub fn apache_modules(paths: &Paths) -> Result<Vec<apache::ModuleInfo>> {
+    let ap = apache::find().ok_or_else(|| anyhow::anyhow!("{}", apache::MISSING_HELP))?;
+    Ok(ap.module_list(&apache_settings(paths)))
+}
+
+/// Save new settings and make Apache use them. If Apache rejects them (a module that needs
+/// another, a log folder that cannot be created), the old settings are put back.
+pub fn apply_apache_settings(paths: &Paths, r: &Runner, new: ApacheSettings) -> Result<()> {
+    paths.ensure_dirs()?;
+    let old = apache_settings(paths);
+    if old == new {
+        return Ok(());
+    }
+    new.save(&paths.apache_settings_file())?;
+    let ap = find_apache(r)?;
+    let result = if proc::is_running(paths, APACHE) {
+        apache_up(paths, r)
+    } else {
+        write_apache_conf(paths, r, &ap)
+    };
+    if let Err(e) = result {
+        old.save(&paths.apache_settings_file())?;
+        let _ = write_apache_conf(paths, r, &ap);
+        bail!("Apache did not accept that change, so nothing was changed. {e:#}");
+    }
+    Ok(())
+}
+
+/// Turn one Apache module on or off.
+pub fn set_apache_module(paths: &Paths, r: &Runner, name: &str, on: bool) -> Result<()> {
+    let short = name.strip_suffix("_module").unwrap_or(name);
+    let ap = find_apache(r)?;
+    if !ap.available_modules().iter().any(|m| m == short) {
+        bail!("this Apache has no module named '{short}'");
+    }
+    if !on && Apache::is_locked(short) {
+        bail!("{short}_module is needed by DevHost and cannot be turned off");
+    }
+    let mut s = apache_settings(paths);
+    s.set_module(short, on);
+    apply_apache_settings(paths, r, s)
+}
+
+/// Where Apache writes its error log. `None` puts it back in `~/devhost/logs`.
+pub fn set_apache_log(paths: &Paths, r: &Runner, path: Option<&str>) -> Result<()> {
+    let mut s = apache_settings(paths);
+    s.error_log = match path.map(str::trim).filter(|p| !p.is_empty()) {
+        Some(p) => {
+            let p = if let Some(rest) = p.strip_prefix("~/") {
+                format!("{}/{}", env::var("HOME").unwrap_or_default(), rest)
+            } else {
+                p.to_string()
+            };
+            if !p.starts_with('/') {
+                bail!("give the full path of the log file, starting with /");
+            }
+            if Path::new(&p).is_dir() {
+                bail!("{p} is a folder. Give the log file itself, like {p}/apache_error.log");
+            }
+            Some(p)
+        }
+        None => None,
+    };
+    apply_apache_settings(paths, r, s)
+}
+
+// ---------- ports and MySQL settings ----------
+
+/// What the Ports and MySQL pages show. The password itself is never sent to the screen.
+#[derive(Debug, Clone, Serialize)]
+pub struct SettingsView {
+    pub http_port: u16,
+    pub https_port: u16,
+    pub mysql_port: u16,
+    pub mysql_network: bool,
+    pub mysql_enabled: bool,
+    pub mysql_log: String,
+    pub password_is_default: bool,
+    pub mysql_running: bool,
+}
+
+pub fn settings_view(paths: &Paths) -> SettingsView {
+    let st = Settings::load(paths);
+    let (http_port, https_port) = web_ports();
+    SettingsView {
+        http_port,
+        https_port,
+        mysql_port: st.mysql_port,
+        mysql_network: st.mysql_network,
+        mysql_enabled: st.mysql_enabled,
+        mysql_log: mysql_log_path(paths, &st).display().to_string(),
+        password_is_default: st.mysql_password == settings::DEFAULT_DB_PASSWORD,
+        mysql_running: proc::is_running(paths, MYSQL),
+    }
+}
+
+fn mysql_log_path(paths: &Paths, st: &Settings) -> PathBuf {
+    match st.mysql_log.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+        Some(p) => PathBuf::from(p),
+        None => paths.log_file("mysql-error"),
+    }
+}
+
+/// Restart MySQL so it reads its new settings. Does nothing when it is not running.
+fn restart_mysql(paths: &Paths, r: &Runner) -> Result<()> {
+    if !proc::is_running(paths, MYSQL) {
+        return Ok(());
+    }
+    proc::stop(r, paths, MYSQL)?;
+    ensure_db(paths, r)
+}
+
+/// Change the password of the database user `root`. MySQL must be running.
+/// Sites keep the password in their own wp-config.php, so those need the new one too.
+pub fn change_mysql_password(paths: &Paths, r: &Runner, new: &str) -> Result<()> {
+    if new.trim().is_empty() || new.len() > 64 || new.chars().any(|c| c.is_control()) {
+        bail!("choose a password of 1 to 64 characters, with no line breaks");
+    }
+    if !proc::is_running(paths, MYSQL) {
+        bail!("start the services first, then change the password");
+    }
+    let pw = settings::sql_quote(new);
+    let sql = format!(
+        "ALTER USER IF EXISTS 'root'@'localhost' IDENTIFIED WITH mysql_native_password BY '{pw}'; \
+         ALTER USER IF EXISTS 'root'@'127.0.0.1' IDENTIFIED WITH mysql_native_password BY '{pw}'; \
+         ALTER USER IF EXISTS 'root'@'::1' IDENTIFIED WITH mysql_native_password BY '{pw}'; \
+         FLUSH PRIVILEGES;"
+    );
+    mysql_exec(paths, r, &sql, true)?;
+    let mut st = Settings::load(paths);
+    st.mysql_password = new.to_string();
+    if !r.dry_run {
+        st.save(paths)?;
+    }
+    Ok(())
+}
+
+fn save_settings(paths: &Paths, r: &Runner, st: &Settings) -> Result<()> {
+    if r.dry_run {
+        return Ok(());
+    }
+    paths.ensure_dirs()?;
+    st.save(paths)
+}
+
+/// Let other computers connect to MySQL (or only this Mac).
+pub fn set_mysql_network(paths: &Paths, r: &Runner, on: bool) -> Result<()> {
+    let mut st = Settings::load(paths);
+    if on && st.mysql_password == settings::DEFAULT_DB_PASSWORD {
+        bail!("change the database password first. Anyone on your network could log in as root with the default one");
+    }
+    if st.mysql_network == on {
+        return Ok(());
+    }
+    st.mysql_network = on;
+    save_settings(paths, r, &st)?;
+    restart_mysql(paths, r)
+}
+
+/// Where MySQL writes its error log. `None` puts it back in `~/devhost/logs`.
+pub fn set_mysql_log(paths: &Paths, r: &Runner, path: Option<&str>) -> Result<()> {
+    let mut st = Settings::load(paths);
+    let old = st.clone();
+    st.mysql_log = match path.map(str::trim).filter(|p| !p.is_empty()) {
+        Some(p) => {
+            let p = match p.strip_prefix("~/") {
+                Some(rest) => format!("{}/{}", env::var("HOME").unwrap_or_default(), rest),
+                None => p.to_string(),
+            };
+            if !p.starts_with('/') {
+                bail!("give the full path of the log file, starting with /");
+            }
+            if Path::new(&p).is_dir() {
+                bail!("{p} is a folder. Give the log file itself, like {p}/mysql_error.log");
+            }
+            if let Some(dir) = Path::new(&p).parent() {
+                fs::create_dir_all(dir).with_context(|| format!("could not create the log folder {}", dir.display()))?;
+            }
+            Some(p)
+        }
+        None => None,
+    };
+    if st == old {
+        return Ok(());
+    }
+    save_settings(paths, r, &st)?;
+    if let Err(e) = restart_mysql(paths, r) {
+        save_settings(paths, r, &old)?;
+        let _ = restart_mysql(paths, r);
+        bail!("MySQL did not start with that log file, so nothing was changed. {e:#}");
+    }
+    Ok(())
+}
+
+/// Include MySQL when starting services (off: sites that need no database start without it).
+pub fn set_mysql_enabled(paths: &Paths, r: &Runner, on: bool) -> Result<()> {
+    let mut st = Settings::load(paths);
+    st.mysql_enabled = on;
+    save_settings(paths, r, &st)?;
+    if !on {
+        proc::stop(r, paths, MYSQL)?;
+    }
+    Ok(())
+}
+
+fn port_busy(paths: &Paths, port: u16) -> Option<String> {
+    let _ = paths;
+    port_owner(port).map(|(_, name)| name)
+}
+
+/// Use other ports for the web server (http and https) and MySQL. Running services are
+/// restarted on the new ports; if a port is taken by another program nothing changes.
+pub fn apply_ports(paths: &Paths, r: &Runner, http: u16, https: u16, mysql: u16) -> Result<StartReport> {
+    if http < 2 || https < 2 {
+        bail!("web ports must be between 2 and 65535");
+    }
+    if mysql < 1024 {
+        bail!("the MySQL port must be between 1024 and 65535");
+    }
+    if http == https || http == mysql || https == mysql {
+        bail!("each service needs its own port");
+    }
+    let old = Settings::load(paths);
+    let mut new = old.clone();
+    new.http_port = http;
+    new.https_port = https;
+    new.mysql_port = mysql;
+    if new == old {
+        return Ok(StartReport::default());
+    }
+    let was_running = proc::is_running(paths, APACHE) || proc::is_running(paths, MYSQL);
+    if was_running {
+        shutdown_all(paths, r)?;
+    }
+    let taken: Vec<String> = [(http, old.http_port), (https, old.https_port), (mysql, old.mysql_port)]
+        .iter()
+        .filter(|(new_p, old_p)| new_p != old_p)
+        .filter_map(|(p, _)| port_busy(paths, *p).map(|n| format!("port {p} is used by '{n}'")))
+        .collect();
+    if !taken.is_empty() {
+        let report = if was_running { start_services(paths, r).ok() } else { None };
+        let _ = report;
+        bail!("nothing was changed: {}. Quit that program or pick another port", taken.join(", "));
+    }
+    save_settings(paths, r, &new)?;
+    if was_running {
+        return start_services(paths, r);
+    }
+    Ok(StartReport::default())
+}
+
+/// Pick ports that are free right now, preferring the standard ones.
+pub fn detect_free_ports(paths: &Paths) -> (u16, u16, u16) {
+    let st = Settings::load(paths);
+    let ours_web = proc::is_running(paths, APACHE);
+    let ours_db = proc::is_running(paths, MYSQL);
+    let pick = |wanted: &[u16], current: u16, ours: bool, avoid: &[u16]| {
+        wanted
+            .iter()
+            .copied()
+            .find(|p| !avoid.contains(p) && ((ours && *p == current) || port_owner(*p).is_none()))
+            .unwrap_or(current)
+    };
+    let http = pick(&[80, 8080, 8081, 8000, 8888], st.http_port, ours_web, &[]);
+    let https = pick(&[443, 8443, 8444, 4443, 8890], st.https_port, ours_web, &[http]);
+    let mysql = pick(&[3306, 3307, 3308, 8889], st.mysql_port, ours_db, &[http, https]);
+    (http, https, mysql)
+}
+
+#[cfg(test)]
+mod db_tests {
+    use super::*;
+
+    #[test]
+    fn parses_database_rows() {
+        let rows = parse_db_rows("achsedu_db\t42\t12.5\nusd-new\t0\t0\n\nbad\n");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0], DbEntry { name: "achsedu_db".into(), tables: 42, mb: 12.5, site: None });
+        assert_eq!(rows[1].name, "usd-new");
+    }
+
+    #[test]
+    fn database_names_are_checked() {
+        assert!(check_db_name("usd-new").is_ok());
+        assert!(check_db_name("a`b").is_err());
+        assert!(check_db_name("mysql").is_err());
+        assert!(check_db_name("").is_err());
+    }
+}

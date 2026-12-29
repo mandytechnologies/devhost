@@ -1,0 +1,17 @@
+[package]
+name = "devhost-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "DevHost: local sites at real addresses, like MAMP Pro but with containers"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-updater = "2"
+devhost-core = { path = "../devhost-core" }
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true

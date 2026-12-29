@@ -1,0 +1,855 @@
+'use strict';
+// DevHost window. Plain JavaScript, no build step. Talks to the Rust side through Tauri commands.
+
+const invoke = (cmd, args) => window.__TAURI__.core.invoke(cmd, args);
+
+const S = {
+  page: 'sites',
+  sites: [],
+  services: { web: false, php: false, db: false, mail: false, ready: true },
+  components: [],
+  dl: '',            // live download progress text
+  checks: null,
+  q: '',
+  busy: {},          // key (site name or '*') -> label such as "Starting…"
+  pending: null,     // a site being added, not in the list yet
+  panel: null,       // name of the site shown in the side panel
+  php: ['8.1', '8.2', '8.3', '8.4', '8.5'],
+  search: null,
+  dbs: null,         // every database on the MySQL server (null: not loaded)
+  dbErr: '',
+  dbSel: [],         // ticked database names
+  dbQ: '',
+  logsSite: null,
+  logs: '',
+  loaded: false,
+};
+
+const $ = (s, el = document) => el.querySelector(s);
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const tilde = (p) => String(p || '').replace(/^\/Users\/[^/]+/, '~');
+const slug = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+
+const ICON = {
+  sites: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3.2 3 14.8 0 18M12 3c-3 3.2-3 14.8 0 18"/>',
+  services: '<rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/>',
+  databases: '<ellipse cx="12" cy="6" rx="8" ry="3"/><path d="M4 6v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/>',
+  mail: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3 7 9 6 9-6"/>',
+  search: '<circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/>',
+  apache: '<path d="M12 3 4 7v5c0 4.4 3.4 8.2 8 9 4.6-.8 8-4.6 8-9V7z"/><path d="M9 12l2 2 4-4"/>',
+  mysql: '<ellipse cx="12" cy="6" rx="8" ry="3"/><path d="M4 6v6c0 1.7 3.6 3 8 3s8-1.3 8-3V6M4 12v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6"/>',
+  ports: '<path d="M7 4v16M7 4 4 7M7 4l3 3M17 20V4M17 20l-3-3M17 20l3-3"/>',
+  logs: '<path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4M9 12h6M9 16h6"/>',
+};
+const NAV = [['sites', 'Sites'], ['services', 'Services'], ['databases', 'Databases'], ['mail', 'Mail catcher'], ['search', 'Search'], ['apache', 'Apache'], ['mysql', 'MySQL'], ['ports', 'Ports'], ['logs', 'Logs']];
+
+// ---------- helpers ----------
+
+function toast(msg, isErr = false) {
+  const el = document.createElement('div');
+  el.className = 'toast' + (isErr ? ' err' : '');
+  el.innerHTML = `<div>${esc(msg)}</div><button aria-label="Dismiss">×</button>`;
+  el.querySelector('button').onclick = () => el.remove();
+  $('#toast-root').appendChild(el);
+  if (!isErr) setTimeout(() => el.remove(), 4500);
+}
+
+// ---------- button loaders ----------
+// A button that starts slow work shows a spinner and fades until the work finishes, so a
+// click always gives feedback. Buttons are remembered by their data-* attributes (or id or
+// text), because the page is often redrawn while the work runs.
+const loadingKeys = new Map();
+let lastBtn = null;
+const MIN_LOADER_MS = 500;
+function btnKey(b) {
+  const d = [...b.attributes].filter((a) => a.name.startsWith('data-')).map((a) => `${a.name}=${a.value}`).join('&');
+  return d || (b.id ? `#${b.id}` : `text:${b.textContent.trim()}`);
+}
+function paintLoading() {
+  document.querySelectorAll('button.btn').forEach((b) => b.classList.toggle('loading', !b.classList.contains('svc') && loadingKeys.has(btnKey(b))));
+}
+function track(btn, work) {
+  if (!btn || !work || typeof work.then !== 'function' || btn.classList.contains('svc')) return work;
+  const key = btnKey(btn);
+  const started = Date.now();
+  loadingKeys.set(key, (loadingKeys.get(key) || 0) + 1);
+  paintLoading();
+  const done = () => setTimeout(() => {
+    const n = (loadingKeys.get(key) || 1) - 1;
+    if (n) loadingKeys.set(key, n); else loadingKeys.delete(key);
+    paintLoading();
+  }, Math.max(0, MIN_LOADER_MS - (Date.now() - started)));
+  work.then(done, done);
+  return work;
+}
+new MutationObserver(() => { if (loadingKeys.size) paintLoading(); }).observe(document.body, { childList: true, subtree: true });
+
+function confirmBox(title, text, okLabel, onOk) {
+  const opener = lastBtn;
+  const root = $('#modal-root');
+  root.innerHTML = `<div class="scrim" data-close></div>
+    <div class="modal" role="dialog" aria-label="${esc(title)}"><h2>${esc(title)}</h2>
+    <p style="margin:0 0 18px;color:var(--soft);line-height:1.5">${esc(text)}</p>
+    <div class="acts"><button class="btn ghost" data-close>Cancel</button><button class="btn danger" id="ok">${esc(okLabel)}</button></div></div>`;
+  root.onclick = (e) => { if (e.target.closest('[data-close]')) root.innerHTML = ''; };
+  $('#ok', root).onclick = () => { root.innerHTML = ''; track(opener, Promise.resolve(onOk())); };
+}
+
+// Run a slow action with a busy label on `key`, show errors, then refresh.
+async function act(key, label, fn, okMsg) {
+  if (label) S.busy[key] = label;
+  if (label && !S.services.ready) pollProgress();
+  update();
+  try {
+    const r = await fn();
+    const msg = typeof okMsg === 'function' ? okMsg(r) : okMsg;
+    if (msg) toast(msg);
+    return r;
+  } catch (e) {
+    toast(String(e), true);
+  } finally {
+    delete S.busy[key];
+    await refresh();
+  }
+}
+
+const siteBusy = (name) => S.busy[name] || S.busy['*'] || null;
+
+// ---------- data ----------
+
+async function refresh() {
+  try {
+    const [sites, services] = await Promise.all([invoke('list_sites'), invoke('services')]);
+    S.sites = sites;
+    S.services = services;
+    S.loaded = true;
+  } catch (e) {
+    S.loaded = true;
+    toast(String(e), true);
+  }
+  update();
+}
+
+async function loadComponents() {
+  try { S.components = await invoke('components'); } catch (_) {}
+  if (S.page === 'services') render();
+}
+
+const fmtBytes = (b) => (b >= 1048576 ? `${(b / 1048576).toFixed(0)} MB` : `${Math.max(1, Math.round(b / 1024))} KB`);
+
+// While programs download, show what is coming in. Stops by itself when nothing is running.
+let dlTimer = null;
+function pollProgress() {
+  if (dlTimer) return;
+  dlTimer = setInterval(async () => {
+    let p = null;
+    try { p = await invoke('progress'); } catch (_) {}
+    const next = p ? `Downloading ${p.label}… ${fmtBytes(p.bytes)}` : '';
+    if (next !== S.dl) { S.dl = next; banner(); }
+    if (!Object.keys(S.busy).length && !S.pending) { clearInterval(dlTimer); dlTimer = null; S.dl = ''; banner(); }
+  }, 700);
+}
+
+async function loadChecks() {
+  try { S.checks = await invoke('doctor'); } catch (e) { toast(String(e), true); }
+  if (S.page === 'services') render();
+}
+
+// ---------- shell ----------
+
+function renderSidebar() {
+  $('#sidebar').innerHTML = `
+    <div class="brand" data-tauri-drag-region><div class="logo"><svg width="17" height="17" viewBox="0 0 102 101" fill="#fff" aria-hidden="true"><path d="M53.9515 0.89612C55.882 2.18301 55.9388 3.95551 56.0361 7.0149C56.0523 8.46366 56.0442 10.1309 56.0442 11.9277C56.0442 16.8325 56.0442 21.9557 56.0442 26.8524C56.0442 32.7041 55.9712 35.982 53.8055 40.2716C50.7962 46.2609 45.321 51.5865 39.0834 54.2736C33.9003 56.645 26.1783 55.7385 19.8028 55.9166C16.9071 55.9166 13.7436 55.9166 10.9209 55.9166C7.66014 55.8114 5.36464 56.2403 2.63112 55.2934C-0.897308 53.8203 -0.824305 47.0298 2.53378 45.492C5.1213 44.4803 7.32758 44.8769 10.7911 44.7798C13.8329 44.7798 17.0774 44.7798 20.1435 44.7798C26.8921 44.6988 33.4623 45.5244 38.1182 41.429C40.3082 39.6403 42.328 37.4388 43.5122 34.857C45.5968 30.454 44.6965 22.6113 44.8911 16.9296C44.8911 14.372 44.8911 11.782 44.8911 9.50774C44.8911 6.53738 44.8668 4.19023 45.54 2.67672C46.8622 -0.317924 51.291 -0.601201 53.919 0.847559L53.9596 0.871839L53.9515 0.89612Z"/><path d="M85.715 8.94125C88.7324 9.63731 93.7128 14.3397 91.8309 17.7309C91.0928 19.204 89.6571 20.5637 88.4323 21.802C84.2793 25.8246 78.7311 31.2635 74.643 35.1646C72.9234 36.7995 70.7658 38.6125 68.3649 37.4956C65.4123 36.1196 61.0809 32.0243 63.5062 28.5764C64.2524 27.4433 65.315 26.3911 66.3127 25.3875C69.7276 22.0125 74.7079 17.1158 78.3823 13.498C81.3511 10.7542 82.8355 8.64179 85.6582 8.94935H85.715V8.94125Z"/><path d="M31.702 62.788C33.7542 63.3788 35.8712 65.5317 37.0474 67.3852C38.5074 69.5057 38.1181 71.6505 36.4228 73.4797C31.2883 78.9105 24.8966 85.264 19.4864 90.4601C18.0182 91.7712 16.3067 92.6049 14.4898 91.6984C12.2267 90.5734 9.94744 88.202 9.12008 85.7739C8.28461 83.0706 10.7423 81.0229 12.4295 79.2099C15.82 75.8025 20.8004 70.8249 24.4667 67.1423C27.1921 64.6009 28.8063 62.2052 31.6371 62.7718L31.6939 62.788H31.702Z"/><path d="M100.365 46.8193L100.34 46.7788C98.556 43.857 93.0808 44.8607 89.5199 44.6664C84.7829 44.6664 79.8431 44.6664 75.1142 44.6664C69.6715 44.6826 66.3864 44.7231 62.3875 46.3337C55.3064 49.1826 49.1823 55.2933 46.3596 62.4481C44.1127 67.7818 44.9239 75.5031 44.7697 81.9861C44.7697 84.746 44.7697 87.7569 44.7697 90.4521C44.859 93.5276 44.494 95.7129 45.4105 98.3029C46.8625 101.71 52.7513 101.807 54.8116 99.0556C55.3145 98.3514 55.5578 97.5502 55.7038 96.6841C55.9796 95.0249 55.9309 92.7911 55.939 90.2335V86.2596C55.939 83.2325 55.939 80.1812 55.939 77.1866C55.9553 71.4563 56.0932 67.8708 58.6726 63.9292C64.7966 54.9858 71.9508 55.779 82.4144 55.8032C85.5211 55.8032 88.8548 55.8032 91.9128 55.8032C94.7923 55.8032 97.0878 55.7871 98.5722 55.0991C101.508 53.7555 101.882 49.4174 100.373 46.8193H100.365Z"/><path d="M76.4121 67.2314C73.6299 64.6415 71.9833 62.2134 69.0632 62.7718L69.0064 62.788C66.9624 63.3465 64.8372 65.3699 63.6773 67.1991C62.2173 69.3034 62.7851 71.432 64.4641 73.2126C69.6878 78.6596 76.5419 85.4745 81.7656 90.452C84.4099 92.9368 86.8838 92.3379 89.3821 90.0393C92.2211 87.4007 93.6162 84.5842 90.5664 81.4519C86.389 77.0166 80.9301 71.8124 76.4202 67.2395L76.4121 67.2314Z"/><path d="M14.8064 9.05438C17.6697 8.46354 19.2676 10.7702 22.0498 13.3278C25.7729 16.9942 30.8587 21.988 34.3466 25.4278C36.8043 27.8478 39.4324 30.3568 36.9828 33.8128C36.0013 35.3182 34.4196 36.8479 32.7973 37.5358C30.372 38.6851 28.2144 36.7265 26.4867 35.0754C22.7636 31.4575 16.7612 25.5249 12.7299 21.5671C11.6105 20.4421 10.3695 19.2523 9.58271 17.9655C7.3602 14.5904 11.6673 10.058 14.7415 9.06247L14.7983 9.04628L14.8064 9.05438Z"/></svg></div><b>DevHost</b></div>
+    <div class="eyebrow">Workspace</div>
+    ${NAV.map(([id, label]) => `<button class="nav ${S.page === id ? 'on' : ''}" data-nav="${id}"><svg viewBox="0 0 24 24" aria-hidden="true">${ICON[id]}</svg>${label}</button>`).join('')}
+    <div class="spacer"></div>
+    <div id="verbox">${verHtml()}</div>`;
+}
+
+// ---------- app updates ----------
+
+S.ver = S.ver || '';
+S.update = S.update || null;
+
+function verHtml() {
+  const u = S.update;
+  const v = S.ver ? `Version ${esc(S.ver)}` : 'DevHost';
+  if (u && u.available) {
+    return `<div class="ver">${v}</div>
+      <div class="upd"><b>Version ${esc(u.version)} is available</b>
+      <button class="btn sm" data-installupdate>Update and restart</button></div>`;
+  }
+  return `<div class="ver">${v}</div><div class="ver"><button class="btn ghost sm" data-checkupdate>Check for updates</button></div>`;
+}
+
+function paintVer() { const el = $('#verbox'); if (el) el.innerHTML = verHtml(); }
+
+// manual: the person pressed the button, so say what happened. Otherwise stay quiet unless there is news.
+async function checkUpdate(manual) {
+  try {
+    const u = await invoke('check_update');
+    S.update = u;
+    paintVer();
+    if (u.available) toast(`DevHost ${u.version} is available`);
+    else if (manual) toast(u.configured ? 'DevHost is up to date' : 'Updates are not set up yet. Run scripts/setup-updates.sh (see the README).', !u.configured);
+  } catch (e) { if (manual) toast(String(e), true); }
+}
+
+async function installUpdate() {
+  toast('Downloading the update. DevHost will restart when it is done.');
+  try { await invoke('install_update'); }
+  catch (e) { toast(String(e), true); }
+}
+
+function banner() {
+  const el = $('#banner');
+  const working = Object.keys(S.busy).length || S.pending;
+  if (S.loaded && !S.services.ready) {
+    const msg = S.dl || (working ? 'Getting ready…' : '');
+    el.innerHTML = `<div class="banner"><span class="grow">${msg
+      ? `<b>${esc(msg)}</b> This only happens once.`
+      : '<b>DevHost needs to download its programs.</b> Web server, PHP, database and mail catcher, about 330 MB, one time only.'}</span>${msg ? '' : '<button class="btn sm" data-fix="setup">Download now</button>'}</div>`;
+  } else {
+    el.innerHTML = '';
+  }
+}
+
+function render() {
+  S.sig = null;
+  renderSidebar();
+  banner();
+  // Keep the scroll position: this runs every few seconds on some pages.
+  const keep = $('#page .scroll');
+  const top = keep ? keep.scrollTop : 0;
+  const same = keep && keep.dataset.page === S.page;
+  const pages = { sites: pageSites, services: pageServices, databases: pageDatabases, mail: pageMail, search: pageSearch, apache: pageApache, mysql: pageMysql, ports: pagePorts, logs: pageLogs };
+  $('#page').innerHTML = pages[S.page]();
+  const next = $('#page .scroll');
+  if (next) {
+    next.dataset.page = S.page;
+    if (same) next.scrollTop = top;
+  }
+  if (S.page === 'logs') loadLogs();
+}
+
+// Refresh after new data without disturbing inputs the person is typing in.
+function update() {
+  banner();
+  if (S.page === 'sites') {
+    const rows = $('#rows');
+    if (rows) { rows.innerHTML = rowsHtml(); $('#sub').textContent = subText(); $('#bar').innerHTML = barHtml(); $('#svcbtn').innerHTML = svcBtnHtml(); }
+    else render();
+  } else if (S.page === 'services' || S.page === 'databases' || S.page === 'mail' || S.page === 'search') {
+    const sig = JSON.stringify([S.page, S.services, S.sites, S.components, S.checks, S.busy, S.dl, S.search, S.dbs, S.dbSel]);
+    if (sig !== S.sig) { render(); S.sig = sig; }
+  }
+  syncPanel();
+}
+
+// ---------- sites ----------
+
+const visibleSites = () => {
+  const q = S.q.trim().toLowerCase();
+  return S.sites.filter((s) => !q || s.name.includes(q) || s.domain.includes(q));
+};
+
+function subText() {
+  const n = S.sites.length, r = S.sites.filter((s) => s.running).length;
+  if (!n && !S.pending) return 'No sites yet';
+  return `${n + (S.pending ? 1 : 0)} site${n + (S.pending ? 1 : 0) === 1 ? '' : 's'} · ${r} running`;
+}
+
+function rowHtml(s) {
+  const busy = siteBusy(s.name);
+  const state = busy ? 'busy' : s.running ? 'run' : 'stop';
+  const label = busy || (s.running ? 'Running' : 'Stopped');
+  return `<div class="cols row" data-open="${esc(s.name)}">
+    <div style="min-width:0"><div class="nm">${esc(s.name)}</div><div class="path">${esc(tilde(s.folder))}</div></div>
+    <div style="min-width:0"><button class="url ${s.running ? '' : 'off'}" data-site="${esc(s.name)}" title="Open ${esc(s.url)}">${esc(s.url)}</button></div>
+    <div><span class="chip">${esc(s.php)}</span></div>
+    <div>${s.https ? '<span class="chip ok">Trusted</span>' : '<span class="chip off">Off</span>'}</div>
+    <div class="status ${state}">
+      ${busy ? '<span class="spin"></span>' : '<span class="dot"></span>'}
+      <span>${esc(label)}</span>
+    </div>
+    <div>${searchChip(s)}</div></div>`;
+}
+
+// Search column: off for the site, on and running, or on but the engine is not running yet.
+function searchChip(s) {
+  if (!s.search) return '<span class="chip off">Off</span>';
+  const v = S.services || {};
+  return v.search ? '<span class="chip ok">On</span>' : '<span class="chip warn" title="Search is on for this site, but the search engine is not running">Engine off</span>';
+}
+
+function pendingRow(p) {
+  return `<div class="cols row"><div><div class="nm">${esc(p.name)}</div><div class="path">${esc(tilde(p.folder))}</div></div>
+    <div class="url off">${esc(p.url)}</div><div><span class="chip">${esc(p.php)}</span></div><div></div>
+    <div class="status busy"><span class="spin"></span><span>Starting…</span></div><div></div></div>`;
+}
+
+function rowsHtml() {
+  const list = visibleSites();
+  if (!list.length && !S.pending) {
+    if (S.q) return `<div class="empty"><h2>No match</h2><p>No site matches “${esc(S.q)}”.</p></div>`;
+    return `<div class="empty"><div class="big"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round"><path d="M5 7h14M5 12h14M5 17h9"/></svg></div>
+      <h2>Add your first site</h2><p>Pick a website folder and DevHost gives it an address like <b>https://mysite.local</b>, with PHP, a database and trusted HTTPS.</p>
+      <button class="btn" data-add>Add site</button></div>`;
+  }
+  return list.map(rowHtml).join('') + (S.pending ? pendingRow(S.pending) : '');
+}
+
+function barHtml() {
+  const v = S.services;
+  const dot = (on, name, note) => `<div class="svc"><span class="d ${on ? 'on' : ''}"></span><b>${name}</b><span>${note}</span></div>`;
+  const anyBusy = Object.keys(S.busy).length || S.pending;
+  return `${dot(v.web, 'Web server', ':80 :443')}${dot(v.php, 'PHP', 'FastCGI')}${dot(v.db, 'MySQL 8.4', ':3306')}${dot(v.mail, 'Mailpit', ':8025')}
+    <div style="flex:1;color:var(--muted)">${anyBusy && !v.ready ? 'The first start downloads programs and can take a few minutes.' : ''}</div>
+`;
+}
+
+const servicesOn = () => { const v = S.services; return !!(v.web || v.php || v.db || v.mail); };
+
+// One button starts or stops everything: web server, PHP, database, mail catcher and every site.
+function svcBtnHtml() {
+  const b = S.busy['*'];
+  if (b) return `<button class="btn svc" disabled><span class="spin"></span>${esc(b === 'Starting…' || b === 'Stopping…' ? b.replace('…', ' services…') : b)}</button>`;
+  if (S.pending) return `<button class="btn svc" disabled><span class="spin"></span>Working…</button>`;
+  return servicesOn()
+    ? '<button class="btn svc stop" data-stopsvc><svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><rect x="5" y="5" width="14" height="14" rx="2.5"/></svg>Stop services</button>'
+    : '<button class="btn svc" data-startsvc><svg width="12" height="12" viewBox="0 0 24 24" fill="#fff"><path d="M7 4.5v15l12-7.5z"/></svg>Start services</button>';
+}
+
+function pageSites() {
+  return `<div class="head" data-tauri-drag-region><div data-tauri-drag-region><h1>Sites</h1><div class="sub" id="sub">${subText()}</div></div>
+    <div class="tools"><span id="svcbtn">${svcBtnHtml()}</span><label class="search"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="6"/><path d="m20 20-4-4"/></svg><input id="q" placeholder="Search sites" value="${esc(S.q)}"></label>
+    <button class="btn" data-add><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.6" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>Add site</button></div></div>
+    <div class="cols thead"><div>Site</div><div>Local URL</div><div>PHP</div><div>SSL</div><div>Status</div><div>Search</div></div>
+    <div class="scroll" id="rows">${rowsHtml()}</div>
+    <div class="bar" id="bar">${barHtml()}</div>`;
+}
+
+// ---------- add site ----------
+
+function openAdd() {
+  const f = { folder: '', name: '', domain: '', php: '8.3', docroot: '', https: true, database: '', nameTouched: false, domainTouched: false };
+  const root = $('#modal-root');
+  root.innerHTML = `<div class="scrim" data-close></div>
+  <div class="modal" role="dialog" aria-label="Add a site"><h2>Add a site</h2>
+    <div class="f"><label>Website folder</label><div class="pick"><input class="field" id="a-folder" placeholder="Choose a folder…" readonly><button class="btn ghost" id="a-browse">Browse…</button></div>
+      <div class="hint">The folder that holds your site, for example a WordPress install.</div></div>
+    <div class="two"><div class="f"><label>Name</label><input class="field" id="a-name" placeholder="my-site" autocomplete="off" spellcheck="false"></div>
+    <div class="f"><label>Local address</label><input class="field" id="a-domain" placeholder="my-site.local" autocomplete="off" spellcheck="false"></div></div>
+    <div class="two"><div class="f"><label>PHP version</label><select id="a-php">${S.php.map((v) => `<option ${v === f.php ? 'selected' : ''}>${v}</option>`).join('')}</select></div>
+    <div class="f"><label>Public folder <span style="font-weight:400;color:var(--muted)">(optional)</span></label><input class="field" id="a-docroot" placeholder="public" autocomplete="off" spellcheck="false"></div></div>
+    <div class="f"><label>Database <span style="font-weight:400;color:var(--muted)">(optional)</span></label><select id="a-db"><option value="">New database (named after the site)</option>${(S.dbs || []).filter((d) => /^[A-Za-z0-9_]+$/.test(d.name)).map((d) => `<option value="${esc(d.name)}">${esc(d.name)}${d.site ? ' (used by ' + esc(d.site) + ')' : ''}</option>`).join('')}</select>
+      <div class="hint">Pick one you already imported, such as a database copied from MAMP.</div></div>
+    <div class="f"><div class="toggle-row"><button class="switch on" id="a-https" role="switch" aria-checked="true" aria-label="Use HTTPS"></button><span>Use trusted HTTPS</span></div>
+      <div class="hint">DevHost makes a certificate your browser trusts. macOS may ask for your password the first time.</div></div>
+    <div class="acts"><button class="btn ghost" data-close>Cancel</button><button class="btn" id="a-go">Add and start</button></div></div>`;
+
+  const q = (id) => $(id, root);
+  // The list of databases may not be loaded yet (MySQL running is needed); fill the dropdown when it arrives.
+  const fillDbs = () => {
+    const sel = q('#a-db');
+    if (!sel || !S.dbs) return;
+    const keep = sel.value;
+    sel.innerHTML = '<option value="">New database (named after the site)</option>' + S.dbs.filter((d) => /^[A-Za-z0-9_]+$/.test(d.name)).map((d) => `<option value="${esc(d.name)}">${esc(d.name)}${d.site ? ' (used by ' + esc(d.site) + ')' : ''}</option>`).join('');
+    sel.value = keep;
+  };
+  if (!S.dbs) invoke('list_databases').then((d) => { S.dbs = d; fillDbs(); }).catch(() => {});
+  root.onclick = (e) => { if (e.target.closest('[data-close]')) root.innerHTML = ''; };
+  q('#a-browse').onclick = (e) => track(e.currentTarget, (async () => {
+    try {
+      const p = await invoke('choose_folder');
+      if (!p) return;
+      f.folder = p;
+      q('#a-folder').value = tilde(p);
+      if (!f.nameTouched) q('#a-name').value = f.name = slug(p.split('/').pop());
+      if (!f.domainTouched) q('#a-domain').value = f.domain = f.name ? `${f.name}.local` : '';
+    } catch (e) { toast(String(e), true); }
+  })());
+  q('#a-name').oninput = (e) => {
+    f.nameTouched = true; f.name = e.target.value.trim();
+    if (!f.domainTouched) q('#a-domain').value = f.domain = f.name ? `${f.name}.local` : '';
+  };
+  q('#a-domain').oninput = (e) => { f.domainTouched = true; f.domain = e.target.value.trim(); };
+  q('#a-php').onchange = (e) => { f.php = e.target.value; };
+  q('#a-db').onchange = (e) => { f.database = e.target.value; };
+  q('#a-docroot').oninput = (e) => { f.docroot = e.target.value.trim(); };
+  q('#a-https').onclick = (e) => { f.https = !f.https; e.target.classList.toggle('on', f.https); e.target.setAttribute('aria-checked', f.https); };
+  q('#a-go').onclick = async () => {
+    if (!f.folder) return toast('Choose your website folder first.', true);
+    const name = f.name || slug(f.folder.split('/').pop());
+    const domain = f.domain || `${name}.local`;
+    root.innerHTML = '';
+    pollProgress();
+    S.pending = { name, folder: f.folder, php: f.php, url: `${f.https ? 'https' : 'http'}://${domain}` };
+    S.page = 'sites'; render();
+    try {
+      await invoke('add_site', { args: { folder: f.folder, name, domain, php: f.php, docroot: f.docroot || '.', https: f.https, database: f.database || null } });
+      toast(`${name} is running at ${S.pending.url}`);
+    } catch (e) { toast(String(e), true); }
+    S.pending = null;
+    await refresh();
+  };
+}
+
+// ---------- side panel ----------
+
+let panelSig = '';
+const siteByName = (n) => S.sites.find((s) => s.name === n);
+
+function syncPanel() {
+  const s = S.panel && siteByName(S.panel);
+  const sig = s ? [s.running, s.php, s.https, siteBusy(s.name), !!s.search, s.database, (s.aliases || []).join(',')].join('|') : 'none';
+  if (sig === panelSig) return;
+  panelSig = sig;
+  if (!s) { $('#panel-root').innerHTML = ''; panelShown = ''; return; }
+  drawPanel(s);
+}
+
+let panelShown = '';
+function drawPanel(s) {
+  const busy = siteBusy(s.name);
+  const root = $('#panel-root');
+  // Redrawing the panel that is already open (a toggle finished, a status changed) must not
+  // slide in again or jump back to the top: that is what made it blink.
+  const again = panelShown === s.name && root.querySelector('.panel');
+  const oldScroll = again ? root.querySelector('.panel').scrollTop : 0;
+  const focusId = again && document.activeElement && root.contains(document.activeElement) ? document.activeElement.id : '';
+  const typed = again && root.querySelector('#p-alias') ? root.querySelector('#p-alias').value : '';
+  panelShown = s.name;
+  root.innerHTML = `<div class="scrim${again ? ' still' : ''}" data-closepanel></div>
+  <aside class="panel${again ? ' still' : ''}" role="dialog" aria-label="${esc(s.name)}"><button class="x" data-closepanel aria-label="Close">×</button>
+    <h2>${esc(s.name)}</h2>
+    <div class="status ${busy ? 'busy' : s.running ? 'run' : 'stop'}" style="margin-top:6px">${busy ? '<span class="spin"></span>' : ''}<span>${esc(busy || (s.running ? 'Running' : 'Stopped'))}</span></div>
+    <div class="kv">
+      <div class="k">Address</div><div class="v"><a href="#" data-site="${esc(s.name)}" style="color:var(--accent)">${esc(s.url)}</a></div>
+      <div class="k">Folder</div><div class="v mono" style="font-size:12px">${esc(tilde(s.folder))}</div>
+      <div class="k">PHP</div><div class="v"><select id="p-php" ${busy ? 'disabled' : ''}>${S.php.map((v) => `<option ${v === s.php ? 'selected' : ''}>${v}</option>`).join('')}</select></div>
+      <div class="k">HTTPS</div><div class="v">${s.https ? 'Trusted certificate' : 'Off'}</div>
+      <div class="k">Database</div><div class="v"><select id="p-db" ${busy ? 'disabled' : ''}>${dbOptions(s)}</select></div>
+    </div>
+    <div class="sec">Aliases</div>
+    <p style="color:var(--soft);line-height:1.45;margin:6px 0 8px">Extra addresses for this site, like the other sites of a multisite network. Type several at once, separated by commas. Each one gets its own entry in /etc/hosts and the HTTPS certificate.</p>
+    ${(s.aliases || []).map((a) => `<div class="line" style="padding:6px 0"><div class="grow mono" style="font-size:13px">${esc(a)}</div><button class="btn ghost sm" data-aliasdel="${esc(s.name)}" data-alias="${esc(a)}" ${busy ? 'disabled' : ''}>Remove</button></div>`).join('')}
+    <div class="stack" style="margin:8px 0 14px"><input class="field" id="p-alias" placeholder="your-site.local" autocapitalize="off" spellcheck="false" ${busy ? 'disabled' : ''}><button class="btn sm" data-aliasadd="${esc(s.name)}" ${busy ? 'disabled' : ''}>Add</button></div>
+    <div class="stack">
+      <button class="btn sm" data-site="${esc(s.name)}">Open site</button>
+      <button class="btn ghost sm" data-folder="${esc(s.name)}">Open folder</button>
+      <button class="btn ghost sm" data-terminal="${esc(s.name)}">Terminal</button>
+      <button class="btn ghost sm" data-logs="${esc(s.name)}">Logs</button>
+    </div>
+    <div class="sec">Search engine</div>
+    <div class="toggle-row" style="margin:8px 0"><button class="switch ${s.search ? 'on' : ''}" role="switch" aria-checked="${!!s.search}" aria-label="Use the search engine" data-sitesearch="${esc(s.name)}" ${busy ? 'disabled' : ''}></button><span>Give this site the search engine's address</span></div>
+    ${s.search ? `<p style="color:var(--soft);line-height:1.45;margin:0 0 6px">Host <b class="mono">http://127.0.0.1:${(S.search && S.search.port) || 9200}</b> · index prefix <b class="mono">${esc(String(s.name).replace(/-/g, '_'))}_</b><br>PHP sees them as <span class="mono">DEVHOST_SEARCH_HOST</span> and <span class="mono">DEVHOST_SEARCH_PREFIX</span>.</p>` : ''}
+    <div class="sec">Database</div>
+    <div class="stack"><button class="btn ghost sm" data-export="${esc(s.name)}">Export .sql</button><button class="btn ghost sm" data-import="${esc(s.name)}">Import .sql</button></div>
+    <div class="sec" style="margin-top:22px">Remove</div>
+    <p style="color:var(--soft);line-height:1.45;margin:6px 0 10px">Stops the site and takes it off the list. Your files and database stay where they are.</p>
+    <button class="btn danger" data-remove="${esc(s.name)}">Remove from DevHost</button>
+  </aside>`;
+  const sel = $('#p-php', root);
+  if (sel) sel.onchange = (e) => changePhp(s.name, e.target.value);
+  const dsel = $('#p-db', root);
+  if (dsel) dsel.onchange = (e) => changeDb(s.name, e.target.value);
+  if (again) {
+    root.querySelector('.panel').scrollTop = oldScroll;
+    const al = $('#p-alias', root);
+    if (al && typed) al.value = typed;
+    if (focusId && $('#' + focusId, root)) $('#' + focusId, root).focus();
+  }
+  if (!S.dbs && !S.dbErr) loadDbs();
+}
+
+// The site's own database first, then every other database on the server.
+function dbOptions(s) {
+  const names = (S.dbs || []).map((d) => d.name).filter((n) => /^[A-Za-z0-9_]+$/.test(n));
+  if (!names.includes(s.database)) names.unshift(s.database);
+  return names.map((n) => `<option value="${esc(n)}" ${n === s.database ? 'selected' : ''}>${esc(n)}${(S.dbs || []).some((d) => d.name === n) ? '' : ' (new)'}</option>`).join('');
+}
+
+function changeDb(name, database) {
+  act(name, 'Changing database…', () => invoke('set_site_database', { name, database }), `${name} now uses ${database}`).then(loadDbs);
+}
+
+function changePhp(name, version) {
+  act(name, `Switching to PHP ${version}…`, () => invoke('set_php', { name, version }), `${name} now runs PHP ${version}`);
+}
+
+function closePanel() { S.panel = null; panelSig = ''; panelShown = ''; $('#panel-root').innerHTML = ''; }
+
+// ---------- other pages ----------
+
+function pageServices() {
+  const v = S.services;
+  const svc = (on, name, note) => `<div class="line"><span class="tick ${on ? 'ok' : 'bad'}">${on ? '✓' : '–'}</span><div class="grow"><div class="t">${name}</div><div class="s">${note}</div></div><span class="chip ${on ? 'ok' : 'off'}">${on ? 'Running' : 'Stopped'}</span></div>`;
+  const programs = S.components.length
+    ? S.components.map((c) => `<div class="line"><span class="tick ${c.installed ? 'ok' : 'bad'}">${c.installed ? '✓' : '–'}</span><div class="grow"><div class="t">${esc(c.label)}</div><div class="s">${c.installed ? esc(c.version || 'Installed') : `Not downloaded yet · ${esc(c.size)}`}</div></div>${c.installed ? '' : `<button class="btn sm" data-install="${esc(c.id)}">Download</button>`}</div>`).join('')
+    : '<div class="card"><p>Loading…</p></div>';
+  const checks = S.checks
+    ? S.checks.map((c) => {
+        let btn = '';
+        if (!c.ok && /downloaded/i.test(c.label)) btn = '<button class="btn sm" data-fix="setup">Download</button>';
+        else if (!c.ok && /hosts/i.test(c.label)) btn = '<button class="btn sm" data-fix="hosts">Fix</button>';
+        return `<div class="line"><span class="tick ${c.ok ? 'ok' : 'bad'}">${c.ok ? '✓' : '!'}</span><div class="grow"><div class="t">${esc(c.label)}</div>${c.ok ? '' : `<div class="s">${esc(c.hint)}</div>`}</div>${btn}</div>`;
+      }).join('')
+    : '<div class="card"><p>Checking…</p></div>';
+  return `<div class="head" data-tauri-drag-region><div data-tauri-drag-region><h1>Services</h1><div class="sub">Shared services that every site uses</div></div>
+    <div class="tools"><button class="btn ghost" data-fix="recheck">Check again</button>${v.ready ? '' : '<button class="btn" data-fix="setup">Download programs</button>'}</div></div>
+    <div class="scroll"><div class="body">
+      ${svc(v.web, 'Web server (Apache)', 'Apache serves each address on ports 80 and 443 with trusted HTTPS, and reads .htaccess')}
+      ${svc(v.php, 'PHP', 'One PHP process per version in use, started only when a site needs it')}
+      ${svc(v.db, 'MySQL 8.4', 'One shared database server, one database per site')}
+      ${svc(v.mail, 'Mailpit', v.mail_enabled === false ? 'Switched off. Outgoing mail is discarded (turn it on from the Mail catcher page)' : 'Catches every email your sites send, so nothing leaves your Mac')}
+      <div class="sec">Programs</div>${programs}
+      <div class="sec">Setup checks</div>${checks}
+    </div></div>`;
+}
+
+async function loadDbs() {
+  try { S.dbs = await invoke('list_databases'); S.dbErr = ''; } catch (e) { S.dbs = null; S.dbErr = String(e); }
+  S.dbSel = S.dbSel.filter((n) => (S.dbs || []).some((d) => d.name === n));
+  if (S.page === 'databases') render();
+  syncPanel();
+}
+
+const dbShown = () => {
+  const q = S.dbQ.trim().toLowerCase();
+  return (S.dbs || []).filter((d) => !q || d.name.toLowerCase().includes(q) || (d.site || '').toLowerCase().includes(q));
+};
+
+function dbRowsHtml() {
+  const list = dbShown();
+  if (!list.length) return '<div class="card"><p>No databases match.</p></div>';
+  return list.map((d) => `<div class="line"><input type="checkbox" data-dbsel="${esc(d.name)}" aria-label="Select ${esc(d.name)}" ${S.dbSel.includes(d.name) ? 'checked' : ''}>
+    <div class="grow"><div class="t mono" style="font-size:13px">${esc(d.name)}</div><div class="s">${d.tables} table${d.tables === 1 ? '' : 's'} · ${d.mb} MB${d.site ? ` · used by <b>${esc(d.site)}</b>` : ''}</div></div>
+    <button class="btn ghost sm" data-dbexport="${esc(d.name)}">Export .sql</button><button class="btn ghost sm" data-dbimport="${esc(d.name)}">Import .sql</button><button class="btn ghost sm" data-dbdrop="${esc(d.name)}" aria-label="Delete ${esc(d.name)}">Delete</button></div>`).join('');
+}
+
+function pageDatabases() {
+  const conn = `<div class="card"><h3>Connect from your Mac</h3><p class="mono" style="margin-top:6px;user-select:text">Host 127.0.0.1 · Port 3306 · User root · Password root</p>
+      <p style="margin-top:8px">In wp-config.php use host <b class="mono">localhost</b>, user <b class="mono">root</b>, password <b class="mono">root</b>. Works with TablePlus, Sequel Ace and similar tools.</p></div>`;
+  if (!S.dbs) {
+    // MySQL is not running (or not loaded yet): show each site's own database like before.
+    const rows = S.sites.map((s) => `<div class="line"><div class="grow"><div class="t">${esc(s.name)}</div><div class="s mono">${esc(s.database)}</div></div>
+      <button class="btn ghost sm" data-export="${esc(s.name)}">Export .sql</button><button class="btn ghost sm" data-import="${esc(s.name)}">Import .sql</button></div>`).join('');
+    return `<div class="head" data-tauri-drag-region><div data-tauri-drag-region><h1>Databases</h1><div class="sub">Every database on the shared MySQL server</div></div><div class="tools"><button class="btn ghost" data-dbreload>Refresh</button></div></div>
+      <div class="scroll"><div class="body">${conn}
+      <div class="card"><p>${esc(S.dbErr || 'Loading…')}</p></div>${rows}</div></div>`;
+  }
+  const n = S.dbSel.length;
+  const allOn = dbShown().length > 0 && dbShown().every((d) => S.dbSel.includes(d.name));
+  return `<div class="head" data-tauri-drag-region><div data-tauri-drag-region><h1>Databases</h1><div class="sub">${S.dbs.length} on the shared MySQL server</div></div>
+    <div class="tools"><button class="btn ghost" data-dbreload>Refresh</button><button class="btn" data-dbexportsel ${n ? '' : 'disabled'}>Export selected${n ? ` (${n})` : ''}</button></div></div>
+    <div class="scroll"><div class="body">${conn}
+      <div style="display:flex;gap:16px;align-items:center;margin:4px 0 8px"><label style="display:flex;gap:8px;align-items:center;font-weight:600"><input type="checkbox" data-dbselall ${allOn ? 'checked' : ''}> Select all</label><input class="field" id="dbq" style="flex:1;max-width:360px" placeholder="Find a database or site…" value="${esc(S.dbQ)}" autocomplete="off" spellcheck="false"></div>
+      <div id="dbrows">${dbRowsHtml()}</div>
+    </div></div>`;
+}
+
+function pageMail() {
+  const on = S.services.mail_enabled !== false;
+  const state = !on ? 'is switched off' : S.services.mail ? 'is running' : 'is stopped';
+  return `<div class="head" data-tauri-drag-region><div data-tauri-drag-region><h1>Mail catcher</h1><div class="sub">Mailpit shows every email your sites try to send</div></div>
+    <div class="tools"><button class="btn ${on ? 'ghost' : ''}" data-mailtoggle="${on ? 'off' : 'on'}">${on ? 'Turn off' : 'Turn on'}</button></div></div>
+    <div class="scroll"><div class="body"><div class="line"><span class="tick ${on && S.services.mail ? 'ok' : 'bad'}">${on && S.services.mail ? '✓' : '–'}</span>
+      <div class="grow"><div class="t">Mailpit ${state}</div><div class="s mono">http://127.0.0.1:8025</div></div>
+      <button class="btn" data-mail ${on && S.services.mail ? '' : 'disabled'}>Open inbox</button></div>
+      ${on ? '' : '<div class="card"><h3>Mail is off</h3><p>Emails from your sites are quietly discarded. WordPress still thinks they were sent, so nothing shows an error. Turn it back on to see them in the inbox.</p></div>'}
+      <div class="card"><h3>Using it in WordPress</h3><p>DevHost sets up outgoing mail for each site. If a plugin asks for SMTP settings, use host <b class="mono">127.0.0.1</b> and port <b class="mono">1025</b>, with no login.</p></div></div></div>`;
+}
+
+// ---------- apache: modules and log file ----------
+
+async function loadSearch() {
+  try { S.search = await invoke('search_view'); } catch (e) { toast(String(e), true); }
+  if (S.page === 'search') render();
+}
+
+function pageSearch() {
+  const v = S.search;
+  if (!v) return headHtml('Search', 'Elasticsearch for WooCommerce, ElasticPress and Magento') + '<div class="scroll"><div class="body"><div class="card"><p>Loading…</p></div></div></div>';
+  const state = !v.enabled ? 'is switched off' : v.running ? 'is running' : 'is stopped';
+  const sites = v.sites.length
+    ? v.sites.map((s) => `<div class="line"><div class="grow"><div class="t">${esc(s.name)}</div><div class="s mono">${esc(s.domain)} · prefix ${esc(s.prefix)}</div></div><button class="switch ${s.on ? 'on' : ''}" role="switch" aria-checked="${s.on}" aria-label="Search for ${esc(s.name)}" data-sitesearch="${esc(s.name)}"></button></div>`).join('')
+    : '<div class="card"><p>No sites yet. Add a site first.</p></div>';
+  return `<div class="head" data-tauri-drag-region><div data-tauri-drag-region><h1>Search</h1><div class="sub">Elasticsearch for WooCommerce, ElasticPress and Magento</div></div>
+    <div class="tools"><button class="btn ${v.enabled ? 'ghost' : ''}" data-searchtoggle="${v.enabled ? 'off' : 'on'}">${v.enabled ? 'Turn off' : 'Turn on'}</button></div></div>
+    <div class="scroll"><div class="body">
+      <div class="line"><span class="tick ${v.enabled && v.running ? 'ok' : 'bad'}">${v.enabled && v.running ? '✓' : '–'}</span>
+        <div class="grow"><div class="t">Elasticsearch ${state}</div><div class="s mono">${esc(v.url)}${v.version ? ' · ' + esc(v.version) : ''}</div></div></div>
+      ${v.enabled ? '' : `<div class="card"><h3>Search is off</h3><p>Turning it on downloads Elasticsearch (about 600 MB, one time) and starts it with your other services. The first start takes up to a minute. It uses ${v.heap_mb} MB of memory or more while it runs.</p></div>`}
+      <div class="sec">Sites</div>${sites}
+      <div class="sec">Settings</div>
+      <div class="portrow"><label for="s-major">Version</label><select id="s-major"><option value="8" ${v.major === '8' ? 'selected' : ''}>Elasticsearch 8 (newest)</option><option value="7" ${v.major === '7' ? 'selected' : ''}>Elasticsearch 7.17 (older Magento and plugins)</option></select><span class="s">Changing it downloads the other version. Old data is kept aside, not deleted.</span></div>
+      <div class="portrow"><label for="s-port">Port</label><input class="field mono" id="s-port" inputmode="numeric" value="${v.port}"><span class="s">Default 9200</span></div>
+      <div class="portrow"><label for="s-heap">Memory (MB)</label><input class="field mono" id="s-heap" inputmode="numeric" value="${v.heap_mb}"><span class="s">512 is enough for local sites</span></div>
+      <div class="stack" style="margin:10px 0"><button class="btn sm" data-searchsave>Save settings</button></div>
+      <div class="card"><h3>Using it</h3><p>Security is off, so no password. Plugins that need a host use <b class="mono">${esc(v.url)}</b>. Sites you switch on above also get <span class="mono">DEVHOST_SEARCH_HOST</span> and <span class="mono">DEVHOST_SEARCH_PREFIX</span> in PHP.</p>
+      <p><b>ElasticPress:</b> in wp-config.php add <span class="mono">define('EP_HOST', getenv('DEVHOST_SEARCH_HOST'));</span> and <span class="mono">define('EP_INDEX_PREFIX', getenv('DEVHOST_SEARCH_PREFIX'));</span><br><b>Magento:</b> in Stores › Configuration › Catalog › Catalog › Catalog Search, pick Elasticsearch 7 or 8, host <span class="mono">127.0.0.1</span>, port <span class="mono">${v.port}</span>, no authentication, and use the site's prefix as the index prefix.</p></div>
+    </div></div>`;
+}
+
+async function loadApache() {
+  try {
+    const [mods, log] = await Promise.all([invoke('apache_modules'), invoke('apache_log')]);
+    S.apache = { mods, log, err: null, q: S.apache ? S.apache.q : '' };
+  } catch (e) {
+    S.apache = { mods: [], log: '', err: String(e), q: '' };
+  }
+  if (S.page === 'apache') render();
+}
+
+function apacheRows() {
+  const q = (S.apache.q || '').trim().toLowerCase();
+  const rows = S.apache.mods.filter((m) => !q || m.name.includes(q) || m.description.toLowerCase().includes(q));
+  if (!rows.length) return '<div class="card"><p>No module matches.</p></div>';
+  return rows.map((m) => `<label class="line modrow">
+      <input type="checkbox" data-mod="${esc(m.short)}" ${m.enabled ? 'checked' : ''} ${m.locked ? 'disabled' : ''}>
+      <div class="grow"><div class="t mono">${esc(m.name)}</div><div class="s">${esc(m.description || '')}${m.locked ? ' (needed by DevHost)' : ''}</div></div></label>`).join('');
+}
+
+function pageApache() {
+  const A = S.apache;
+  if (!A) return `<div class="head" data-tauri-drag-region><div data-tauri-drag-region><h1>Apache</h1><div class="sub">Modules and log file</div></div></div><div class="scroll"><div class="body"><div class="card"><p>Loading…</p></div></div></div>`;
+  if (A.err) return `<div class="head" data-tauri-drag-region><div data-tauri-drag-region><h1>Apache</h1><div class="sub">Modules and log file</div></div></div><div class="scroll"><div class="body"><div class="card"><h3>Apache is not available</h3><p>${esc(A.err)}</p></div></div></div>`;
+  const on = A.mods.filter((m) => m.enabled).length;
+  return `<div class="head" data-tauri-drag-region><div data-tauri-drag-region><h1>Apache</h1><div class="sub">${on} of ${A.mods.length} modules on. Changes apply straight away, without dropping sites.</div></div></div>
+    <div class="scroll"><div class="body">
+      <div class="card"><h3>Apache error log file</h3>
+        <div class="f"><div class="pick"><input class="field mono" id="apachelog" value="${esc(A.log)}" spellcheck="false">
+        <button class="btn ghost" data-chooselog>Choose…</button></div></div>
+        <div style="display:flex;gap:8px;margin-top:10px"><button class="btn" data-savelog>Save</button><button class="btn ghost" data-resetlog>Use default</button><button class="btn ghost" data-showlog>Show in Finder</button></div></div>
+      <div class="sec">Modules</div>
+      <div class="search" style="width:100%"><input id="modq" placeholder="Search modules" value="${esc(A.q || '')}"></div>
+      <div id="modrows" style="display:flex;flex-direction:column;gap:8px">${apacheRows()}</div>
+    </div></div>`;
+}
+
+// ---------- ports and MySQL ----------
+
+async function loadCfg() {
+  try {
+    const [cfg, tools] = await Promise.all([invoke('settings'), invoke('db_tools')]);
+    S.cfg = cfg; S.tools = tools;
+  } catch (e) { S.cfgErr = String(e); }
+  if (S.page === 'mysql' || S.page === 'ports') render();
+}
+
+const headHtml = (title, sub) => `<div class="head" data-tauri-drag-region><div data-tauri-drag-region><h1>${title}</h1><div class="sub">${sub}</div></div></div>`;
+
+function pagePorts() {
+  const c = S.cfg;
+  if (!c) return headHtml('Ports', 'Which ports each service listens on') + '<div class="scroll"><div class="body"><div class="card"><p>Loading…</p></div></div></div>';
+  const row = (id, label, value, note) => `<div class="portrow"><label for="${id}">${label}</label><input class="field mono" id="${id}" inputmode="numeric" value="${value}"><span class="s">${note}</span></div>`;
+  return headHtml('Ports', 'Which ports each service listens on') + `<div class="scroll"><div class="body">
+    <div class="card"><h3>Ports</h3>
+      ${row('p-http', 'Apache', c.http_port, 'http. Valid values are 2 to 65535')}
+      ${row('p-https', 'Apache (SSL)', c.https_port, 'https. Valid values are 2 to 65535')}
+      ${row('p-mysql', 'MySQL', c.mysql_port, 'Valid values are 1024 to 65535')}
+      <p style="margin-top:10px">If you use a port other than 80 and 443, site addresses need it, like <span class="mono">https://site.local:8443</span>. Applying new ports restarts running services.</p>
+      <div style="display:flex;gap:8px;margin-top:12px;flex-wrap:wrap">
+        <button class="btn" data-applyports>Apply</button>
+        <button class="btn ghost" data-stdports>Set ports to 80, 443 &amp; 3306</button>
+        <button class="btn ghost" data-detectports>Auto-detect free ports</button></div></div>
+    <div class="card"><h3>Run servers as</h3><p>DevHost runs every service as your own macOS user, so there is no password prompt and your site files keep their normal owner. This cannot be changed.</p></div>
+  </div></div>`;
+}
+
+function pageMysql() {
+  const c = S.cfg;
+  if (!c) return headHtml('MySQL', 'Database server options') + '<div class="scroll"><div class="body"><div class="card"><p>Loading…</p></div></div></div>';
+  const tools = (S.tools || []).filter((x) => x.installed);
+  return headHtml('MySQL', `MySQL 8.4 is configured to use port ${c.mysql_port}.`) + `<div class="scroll"><div class="body">
+    <label class="line"><input type="checkbox" data-mysqlenable ${c.mysql_enabled ? 'checked' : ''}><div class="grow"><div class="t">Include MySQL server when starting services</div><div class="s">Turn off for sites that need no database. A running MySQL is stopped.</div></div></label>
+    <div class="card"><h3>Password of the database user "root"</h3>
+      <p>${c.password_is_default ? 'It is still the default, <span class="mono">root</span>.' : 'It has been changed.'} MySQL must be running to change it. Each site's wp-config.php keeps its own copy, so update DB_PASSWORD there afterwards.</p>
+      <div class="f"><div class="pick"><input class="field mono" id="newpw" type="password" placeholder="New password" autocomplete="new-password"><button class="btn" data-changepw>Change password</button></div></div></div>
+    <label class="line"><input type="checkbox" data-mysqlnet ${c.mysql_network ? 'checked' : ''}><div class="grow"><div class="t">Allow network access to MySQL</div><div class="s">${c.mysql_network ? 'From other computers on your network.' : 'Only from this Mac.'} Change the password first: with the default one anyone on your network could log in.</div></div></label>
+    <div class="card"><h3>Administer MySQL with</h3>
+      ${tools.length ? `<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">${tools.map((x) => `<button class="btn ghost" data-dbtool="${esc(x.name)}">Open ${esc(x.name)}</button>`).join('')}</div>` : '<p>No database app found (Sequel Ace, TablePlus, MySQL Workbench).</p>'}
+      <p style="margin-top:10px">Connect with host <span class="mono">127.0.0.1</span>, port <span class="mono">${c.mysql_port}</span>, user <span class="mono">root</span>.</p></div>
+    <div class="card"><h3>MySQL error log file</h3>
+      <div class="f"><div class="pick"><input class="field mono" id="mysqllog" value="${esc(c.mysql_log)}" spellcheck="false"><button class="btn ghost" data-choosemysqllog>Choose…</button></div></div>
+      <div style="display:flex;gap:8px;margin-top:10px"><button class="btn" data-savemysqllog>Save</button><button class="btn ghost" data-resetmysqllog>Use default</button><button class="btn ghost" data-showmysqllog>Show in Finder</button></div></div>
+  </div></div>`;
+}
+
+function pageLogs() {
+  if (!S.logsSite && S.sites.length) S.logsSite = S.sites[0].name;
+  const opts = S.sites.map((s) => `<option ${s.name === S.logsSite ? 'selected' : ''}>${esc(s.name)}</option>`).join('');
+  return `<div class="head" data-tauri-drag-region><div data-tauri-drag-region><h1>Logs</h1><div class="sub">Recent web server and PHP output</div></div>
+    <div class="tools">${S.sites.length ? `<select id="l-site">${opts}</select><button class="btn ghost" id="l-refresh">Refresh</button>` : ''}</div></div>
+    <div class="scroll"><div class="body">${S.sites.length ? '<pre class="log" id="log">Loading…</pre>' : '<div class="card"><p>Add a site to see its logs here.</p></div>'}</div></div>`;
+}
+
+async function loadLogs() {
+  const pre = $('#log'); if (!pre || !S.logsSite) return;
+  const sel = $('#l-site'); if (sel) { sel.onchange = (e) => { S.logsSite = e.target.value; loadLogs(); }; $('#l-refresh').onclick = (e) => track(e.currentTarget, loadLogs()); }
+  pre.textContent = 'Loading…';
+  try { pre.textContent = (await invoke('site_logs', { name: S.logsSite })).trim() || 'No output yet.'; pre.scrollTop = pre.scrollHeight; }
+  catch (e) { pre.textContent = String(e); }
+}
+
+// ---------- events ----------
+
+function onDocClick(e) {
+  const t = e.target;
+  const get = (attr) => { const el = t.closest(`[${attr}]`); return el ? el.getAttribute(attr) : null; };
+
+  const nav = get('data-nav');
+  if (nav) { S.page = nav; closePanel(); render(); if (nav === 'services') { loadChecks(); loadComponents(); } if (nav === 'apache') loadApache(); if (nav === 'search') loadSearch(); if (nav === 'databases') loadDbs(); if (nav === 'mysql' || nav === 'ports') loadCfg(); return; }
+  if (t.closest('[data-checkupdate]')) return checkUpdate(true);
+  if (t.closest('[data-installupdate]')) return installUpdate();
+  if (t.closest('[data-add]')) return openAdd();
+  if (t.closest('[data-closepanel]')) return closePanel();
+
+  const site = get('data-site');
+  if (site) { e.preventDefault(); return act(`open:${site}`, null, () => invoke('open_site', { name: site })); }
+  if (t.closest('[data-startsvc]')) {
+    return act('*', 'Starting…', async () => {
+      const failed = await invoke('start_services');
+      if (failed && failed.length) toast(`${failed.length} site(s) could not start: ${failed[0]}`, true);
+      return failed;
+    }, (failed) => (failed && failed.length ? null : 'Services are running'));
+  }
+  if (t.closest('[data-stopsvc]')) return act('*', 'Stopping…', () => invoke('stop_services'), 'All services stopped');
+  const cfgDone = (msg) => () => { toast(msg); return loadCfg(); };
+  const cfgFail = (x) => { toast(String(x), true); loadCfg(); };
+  const portVals = () => ['p-http', 'p-https', 'p-mysql'].map((id) => parseInt($('#' + id).value, 10));
+  if (t.closest('[data-applyports]')) {
+    const [a, b, c] = portVals();
+    if (![a, b, c].every((n) => Number.isInteger(n) && n > 0 && n < 65536)) return toast('Enter whole numbers between 2 and 65535', true);
+    return act('*', 'Applying ports…', () => invoke('apply_ports', { http: a, https: b, mysql: c }), (f) => (f && f.length ? `Ports changed, but ${f.length} site(s) did not restart` : 'Ports changed')).then(loadCfg);
+  }
+  if (t.closest('[data-stdports]')) { $('#p-http').value = 80; $('#p-https').value = 443; $('#p-mysql').value = 3306; return; }
+  if (t.closest('[data-detectports]')) return invoke('detect_ports').then(([a, b, c]) => { $('#p-http').value = a; $('#p-https').value = b; $('#p-mysql').value = c; toast('Free ports found. Click Apply to use them'); }).catch((x) => toast(String(x), true));
+  if (t.closest('[data-changepw]')) { const pw = $('#newpw').value; if (!pw) return toast('Type the new password first', true); return invoke('change_mysql_password', { password: pw }).then(cfgDone('Password changed. Update DB_PASSWORD in each wp-config.php')).catch(cfgFail); }
+  if (t.matches('[data-mysqlenable]')) return invoke('set_mysql_enabled', { on: t.checked }).then(cfgDone(t.checked ? 'MySQL will start with the services' : 'MySQL is left out of the services')).catch(cfgFail);
+  if (t.matches('[data-mysqlnet]')) return invoke('set_mysql_network', { on: t.checked }).then(cfgDone(t.checked ? 'MySQL accepts network connections' : 'MySQL accepts only this Mac')).catch(cfgFail);
+  const dbt = get('data-dbtool'); if (dbt) return invoke('open_db_tool', { name: dbt }).catch((x) => toast(String(x), true));
+  if (t.closest('[data-choosemysqllog]')) return invoke('choose_mysql_log_file').then((p) => { if (p) $('#mysqllog').value = p; }).catch((x) => toast(String(x), true));
+  if (t.closest('[data-savemysqllog]')) return invoke('set_mysql_log', { path: $('#mysqllog').value }).then(cfgDone('Log file saved')).catch(cfgFail);
+  if (t.closest('[data-resetmysqllog]')) return invoke('set_mysql_log', { path: null }).then(cfgDone('Log file is back in the DevHost folder')).catch(cfgFail);
+  if (t.closest('[data-showmysqllog]')) return invoke('reveal_path', { path: $('#mysqllog').value }).catch((x) => toast(String(x), true));
+
+  const mod = get('data-mod');
+  if (mod && t.matches('input[type=checkbox]')) {
+    const on = t.checked;
+    return invoke('set_apache_module', { name: mod, on })
+      .then(() => { S.apache.mods.find((m) => m.short === mod).enabled = on; toast(`${mod}_module is ${on ? 'on' : 'off'}`); render(); })
+      .catch((x) => { t.checked = !on; toast(String(x), true); });
+  }
+  if (t.closest('[data-chooselog]')) return invoke('choose_log_file').then((p) => { if (p) $('#apachelog').value = p; }).catch((x) => toast(String(x), true));
+  if (t.closest('[data-savelog]')) return invoke('set_apache_log', { path: $('#apachelog').value })
+    .then((p) => { S.apache.log = p; toast('Log file saved'); render(); }).catch((x) => toast(String(x), true));
+  if (t.closest('[data-resetlog]')) return invoke('set_apache_log', { path: null })
+    .then((p) => { S.apache.log = p; toast('Log file is back in the DevHost folder'); render(); }).catch((x) => toast(String(x), true));
+  if (t.closest('[data-showlog]')) return invoke('reveal_path', { path: $('#apachelog').value }).catch((x) => toast(String(x), true));
+
+  if (t.matches('[data-dbsel]')) {
+    const n = t.getAttribute('data-dbsel');
+    S.dbSel = t.checked ? [...new Set([...S.dbSel, n])] : S.dbSel.filter((x) => x !== n);
+    return render();
+  }
+  if (t.matches('[data-dbselall]')) {
+    const shown = dbShown().map((d) => d.name);
+    S.dbSel = t.checked ? [...new Set([...S.dbSel, ...shown])] : S.dbSel.filter((x) => !shown.includes(x));
+    return render();
+  }
+  if (t.closest('[data-dbreload]')) return loadDbs();
+  if (t.closest('[data-dbexportsel]')) return act('*', `Exporting ${S.dbSel.length} database(s)…`, () => invoke('export_databases', { names: S.dbSel }), (p) => `Saved in ${tilde(p)}`);
+  const dbx = get('data-dbexport');
+  if (dbx) return act('*', `Exporting ${dbx}…`, () => invoke('export_databases', { names: [dbx] }), (p) => `Saved in ${tilde(p)}`);
+  const dbi = get('data-dbimport');
+  if (dbi) return act('*', null, () => invoke('import_database', { name: dbi }), (ok) => (ok ? `Imported into ${dbi}` : 'Import cancelled')).then(loadDbs);
+  const dbd = get('data-dbdrop');
+  if (dbd) {
+    const d = (S.dbs || []).find((x) => x.name === dbd);
+    return confirmBox(`Delete ${dbd}?`, `This permanently deletes the database and its ${d ? d.tables : ''} tables${d && d.site ? `. The site ${d.site} uses it and will stop working until you import it again` : ''}. Export it first if you may need it.`, 'Delete', async () => {
+      await act('*', 'Deleting…', () => invoke('drop_database', { name: dbd }), `${dbd} was deleted`);
+      loadDbs();
+    });
+  }
+  const aa = get('data-aliasadd');
+  if (aa) {
+    const el = $('#p-alias');
+    const address = (el && el.value || '').trim();
+    if (!address) return toast('Type an address such as kbwfinancial.local', true);
+    return act(aa, `Adding ${address.split(/[\s,;]+/).filter(Boolean).length} address(es)… (your password may be needed once)`, () => invoke('add_alias', { name: aa, address }), `Added to ${aa}`);
+  }
+  const ad = get('data-aliasdel');
+  if (ad) {
+    const address = t.closest('[data-aliasdel]').getAttribute('data-alias');
+    return act(ad, `Removing ${address}…`, () => invoke('remove_alias', { name: ad, address }), `${address} removed`);
+  }
+  const ss = get('data-sitesearch');
+  if (ss) {
+    const on = !(t.closest('[data-sitesearch]').classList.contains('on'));
+    return act(ss, on ? 'Turning search on…' : 'Turning search off…', () => invoke('set_site_search', { name: ss, on }), on ? `Search is on for ${ss}` : `Search is off for ${ss}`).then(loadSearch);
+  }
+  const st = get('data-searchtoggle');
+  if (st) return act('*', st === 'on' ? 'Turning search on… (the first time it downloads about 600 MB)' : 'Turning search off…', () => invoke('set_search_enabled', { on: st === 'on' }), st === 'on' ? 'Search engine is on' : 'Search engine is off').then(loadSearch);
+  if (t.closest('[data-searchsave]')) return act('*', 'Saving search settings…', () => invoke('set_search_options', { version: $('#s-major').value, port: parseInt($('#s-port').value, 10) || 0, heapMb: parseInt($('#s-heap').value, 10) || 0 }), 'Search settings saved').then(loadSearch);
+  const mt = get('data-mailtoggle');
+  if (mt) return act('*', mt === 'on' ? 'Turning mail on…' : 'Turning mail off…', () => invoke('set_mail', { on: mt === 'on' }), mt === 'on' ? 'Mail catcher is on' : 'Mail catcher is off');
+  if (t.closest('[data-mail]')) return invoke('open_mail').catch((x) => toast(String(x), true));
+
+  const folder = get('data-folder'); if (folder) return invoke('open_folder', { name: folder }).catch((x) => toast(String(x), true));
+  const term = get('data-terminal'); if (term) return invoke('open_terminal', { name: term }).catch((x) => toast(String(x), true));
+  const logs = get('data-logs'); if (logs) { S.logsSite = logs; closePanel(); S.page = 'logs'; return render(); }
+
+  const exp = get('data-export');
+  if (exp) return act(`db:${exp}`, null, () => invoke('db_export', { name: exp }), (p) => `Saved ${tilde(p)}`);
+  const imp = get('data-import');
+  if (imp) return act(`db:${imp}`, null, () => invoke('db_import', { name: imp }), (ok) => (ok ? 'Database imported' : 'Import cancelled'));
+
+  const rm = get('data-remove');
+  if (rm) return confirmBox(`Remove ${rm}?`, 'The site stops and leaves your list. Your files and database are kept.', 'Remove', async () => {
+    closePanel();
+    await act(rm, 'Removing…', () => invoke('remove_site', { name: rm }), `${rm} was removed`);
+  });
+
+  const fix = get('data-fix');
+  if (fix) {
+    if (fix === 'recheck') return loadChecks();
+    const run = { setup: ['run_setup', 'Everything is downloaded'], hosts: ['sync_hosts', 'Hosts file updated'] }[fix];
+    return act('*', fix === 'setup' ? 'Downloading…' : 'Working…', () => invoke(run[0]), run[1]).then(() => { loadChecks(); loadComponents(); });
+  }
+
+  const inst = get('data-install');
+  if (inst) return act('*', 'Downloading…', () => invoke('install_component', { id: inst }), 'Downloaded').then(loadComponents);
+
+  const row = get('data-open');
+  if (row && !t.closest('button,a')) { S.panel = row; panelSig = ''; syncPanel(); }
+}
+document.addEventListener('click', (e) => {
+  const btn = e.target.closest('button.btn');
+  lastBtn = btn;
+  const work = onDocClick(e);
+  if (btn) track(btn, work);
+});
+
+document.addEventListener('input', (e) => {
+  if (e.target.id === 'modq') { S.apache.q = e.target.value; $('#modrows').innerHTML = apacheRows(); }
+  if (e.target.id === 'dbq') { S.dbQ = e.target.value; $('#dbrows').innerHTML = dbRowsHtml(); }
+  if (e.target.id === 'q') { S.q = e.target.value; $('#rows').innerHTML = rowsHtml(); }
+});
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') { $('#modal-root').innerHTML = ''; closePanel(); }
+});
+
+// ---------- start ----------
+
+(async function init() {
+  try { S.php = await invoke('php_versions'); } catch (_) {}
+  try { S.ver = await invoke('app_version'); } catch (_) {}
+  render();
+  await refresh();
+  setInterval(() => { if (!Object.keys(S.busy).length && !S.pending) refresh(); }, 4000);
+  // Look for a new version a few seconds after launch, then every six hours.
+  setTimeout(() => checkUpdate(false), 5000);
+  setInterval(() => checkUpdate(false), 6 * 60 * 60 * 1000);
+})();

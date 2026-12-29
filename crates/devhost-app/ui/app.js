@@ -119,11 +119,15 @@ const siteBusy = (name) => S.busy[name] || S.busy['*'] || null;
 
 // ---------- data ----------
 
+// Show only the version number, like 8.19.21, not 8.19.21-darwin-x86_64.
+const cleanVer = (v) => String(v || '').replace(/-(darwin|macos|linux)[\w.-]*$/, '');
+
 async function refresh() {
   try {
-    const [sites, services] = await Promise.all([invoke('list_sites'), invoke('services')]);
+    const [sites, services, cfg] = await Promise.all([invoke('list_sites'), invoke('services'), invoke('settings').catch(() => null)]);
     S.sites = sites;
     S.services = services;
+    if (cfg && S.page !== 'ports') S.cfg = cfg;
     S.loaded = true;
   } catch (e) {
     S.loaded = true;
@@ -293,7 +297,7 @@ function update() {
     if (rows) { rows.innerHTML = rowsHtml(); $('#sub').textContent = subText(); $('#bar').innerHTML = barHtml(); $('#svcbtn').innerHTML = svcBtnHtml(); }
     else render();
   } else if (S.page === 'services' || S.page === 'databases' || S.page === 'mail' || S.page === 'search') {
-    const sig = JSON.stringify([S.page, S.services, S.sites, S.components, S.checks, S.busy, S.dl, S.search, S.dbs, S.dbSel]);
+    const sig = JSON.stringify([S.page, S.services, S.sites, S.components, S.checks, S.busy, S.dl, S.search, S.dbs, S.dbSel, S.cfg && [S.cfg.http_port, S.cfg.https_port, S.cfg.mysql_port]]);
     if (sig !== S.sig) { render(); S.sig = sig; }
   }
   syncPanel();
@@ -356,7 +360,7 @@ function barHtml() {
   const v = S.services;
   const dot = (on, name, note) => `<div class="svc"><span class="d ${on ? 'on' : ''}"></span><b>${name}</b><span>${note}</span></div>`;
   const anyBusy = Object.keys(S.busy).length || S.pending;
-  return `${dot(v.web, 'Web server', ':80 :443')}${dot(v.php, 'PHP', 'FastCGI')}${dot(v.db, 'MySQL 8.4', ':3306')}${dot(v.mail, 'Mailpit', ':8025')}
+  return `${dot(v.web, 'Web server', `:${S.cfg ? S.cfg.http_port : 80} :${S.cfg ? S.cfg.https_port : 443}`)}${dot(v.php, 'PHP', 'FastCGI')}${dot(v.db, 'MySQL 8.4', `:${S.cfg ? S.cfg.mysql_port : 3306}`)}${dot(v.mail, 'Mailpit', ':8025')}
     <div style="flex:1;color:var(--muted)">${anyBusy && !v.ready ? 'The first start downloads programs and can take a few minutes.' : ''}</div>
 `;
 }
@@ -539,7 +543,7 @@ function pageServices() {
   const v = S.services;
   const svc = (on, name, note) => `<div class="line"><span class="tick ${on ? 'ok' : 'bad'}">${on ? '✓' : '–'}</span><div class="grow"><div class="t">${name}</div><div class="s">${note}</div></div><span class="chip ${on ? 'ok' : 'off'}">${on ? 'Running' : 'Stopped'}</span></div>`;
   const programs = S.components.length
-    ? S.components.map((c) => `<div class="line"><span class="tick ${c.installed ? 'ok' : 'bad'}">${c.installed ? '✓' : '–'}</span><div class="grow"><div class="t">${esc(c.label)}</div><div class="s">${c.installed ? esc(c.version || 'Installed') : `Not downloaded yet · ${esc(c.size)}`}</div></div>${c.installed ? '' : `<button class="btn sm" data-install="${esc(c.id)}">Download</button>`}</div>`).join('')
+    ? S.components.map((c) => `<div class="line"><span class="tick ${c.installed ? 'ok' : 'bad'}">${c.installed ? '✓' : '–'}</span><div class="grow"><div class="t">${esc(c.label)}</div><div class="s">${c.installed ? esc(cleanVer(c.version) || 'Installed') : `Not downloaded yet · ${esc(c.size)}`}</div></div>${c.installed ? '' : `<button class="btn sm" data-install="${esc(c.id)}">Download</button>`}</div>`).join('')
     : '<div class="card"><p>Loading…</p></div>';
   const checks = S.checks
     ? S.checks.map((c) => {
@@ -582,7 +586,7 @@ function dbRowsHtml() {
 }
 
 function pageDatabases() {
-  const conn = `<div class="card"><h3>Connect from your Mac</h3><p class="mono" style="margin-top:6px;user-select:text">Host 127.0.0.1 · Port 3306 · User root · Password root</p>
+  const conn = `<div class="card"><h3>Connect from your Mac</h3><p class="mono" style="margin-top:6px;user-select:text">Host 127.0.0.1 · Port ${S.cfg ? S.cfg.mysql_port : 3306} · User root · Password root</p>
       <p style="margin-top:8px">In wp-config.php use host <b class="mono">localhost</b>, user <b class="mono">root</b>, password <b class="mono">root</b>. Works with TablePlus, Sequel Ace and similar tools.</p></div>`;
   if (!S.dbs) {
     // MySQL is not running (or not loaded yet): show each site's own database like before.
@@ -632,7 +636,7 @@ function pageSearch() {
     <div class="tools"><button class="btn ${v.enabled ? 'ghost' : ''}" data-searchtoggle="${v.enabled ? 'off' : 'on'}">${v.enabled ? 'Turn off' : 'Turn on'}</button></div></div>
     <div class="scroll"><div class="body">
       <div class="line"><span class="tick ${v.enabled && v.running ? 'ok' : 'bad'}">${v.enabled && v.running ? '✓' : '–'}</span>
-        <div class="grow"><div class="t">Elasticsearch ${state}</div><div class="s mono">${esc(v.url)}${v.version ? ' · ' + esc(v.version) : ''}</div></div></div>
+        <div class="grow"><div class="t">Elasticsearch ${state}</div><div class="s mono">${esc(v.url)}${v.version ? ' · ' + esc(cleanVer(v.version)) : ''}</div></div></div>
       ${v.enabled ? '' : `<div class="card"><h3>Search is off</h3><p>Turning it on downloads Elasticsearch (about 600 MB, one time) and starts it with your other services. The first start takes up to a minute. It uses ${v.heap_mb} MB of memory or more while it runs.</p></div>`}
       <div class="sec">Sites</div>${sites}
       <div class="sec">Settings</div>

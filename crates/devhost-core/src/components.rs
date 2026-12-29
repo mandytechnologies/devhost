@@ -453,7 +453,9 @@ pub fn install(paths: &Paths, r: &Runner, c: &Component) -> Result<()> {
                     bail!("the Elasticsearch download did not contain bin/elasticsearch");
                 }
             }
-            url.rsplit('/').next().unwrap_or("8").trim_end_matches(".tar.gz").trim_start_matches("elasticsearch-").to_string()
+            let name = url.rsplit('/').next().unwrap_or("8").trim_end_matches(".tar.gz").trim_start_matches("elasticsearch-");
+            // Keep just the number, like 8.19.21, without "-darwin-x86_64".
+            name.split("-darwin").next().unwrap_or(name).split("-linux").next().unwrap_or(name).to_string()
         }
         Component::Mysql => {
             let archive = dl.join("mysql.tar.gz");

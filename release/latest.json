@@ -1,15 +1,15 @@
 {
-  "version": "0.1.2",
-  "notes": "Test",
-  "pub_date": "2026-12-29T14:11:35Z",
+  "version": "0.1.3",
+  "notes": "Update progress, clearer install error",
+  "pub_date": "2026-12-29T15:02:01Z",
   "platforms": {
     "darwin-aarch64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUVVBLcUZWR2M3QUJxWVhudHFhcjUzK2NQY1JaNkxjeU9pMFRBWEJTQlhTNDB4bk91MFAyQmlDV1NDSThuaUJUSHBwVzN4OXlMZGppeURMT3ZvR09NSEFmRzJyaElGS0FVPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NTUzNDkwCWZpbGU6RGV2SG9zdC5hcHAudGFyLmd6CXZlcnNpb246MC4xLjIKRC9oY1FJVnYxUSs4Uk9yZDNJcjdNdWRuWFdTcDB2V0M2M2JCWHRheUpNQ2xaYmk1V3hBQTRMK20wQ0tXd0VuM1ppNVVrNGc5a0dOL1RBS0hQVTcwQ1E9PQo=",
-      "url": "https://github.com/mandytechnologies/devhost/releases/download/v0.1.2/DevHost_0.1.2_universal.app.tar.gz"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUVVBLcUZWR2M3QUo0L1pud2YyVk16SFNsdXFuYk9Kblo5NFJ3b2NoZXE0U0RhWGl5Q1BzN0FDMmV0M2ZkVEhYajYvMmRkM3hWamIrSVV3ZWhVSE54Z2NNbWtURzRsWEFNPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NTU2NTE2CWZpbGU6RGV2SG9zdC5hcHAudGFyLmd6CXZlcnNpb246MC4xLjMKNEVURlpGYmJnOXROanhtZU0yWHhmRkNGUVlkNDRHQWc5TUxVUVhGMVVLQzV6Q1hINnhNOHBxeHUrK1ZmQ1pOQzBsc3YyR09qU0JwbE1KTHVFNWRQQ1E9PQo=",
+      "url": "https://github.com/mandytechnologies/devhost/releases/download/v0.1.3/DevHost_0.1.3_universal.app.tar.gz"
     },
     "darwin-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUVVBLcUZWR2M3QUJxWVhudHFhcjUzK2NQY1JaNkxjeU9pMFRBWEJTQlhTNDB4bk91MFAyQmlDV1NDSThuaUJUSHBwVzN4OXlMZGppeURMT3ZvR09NSEFmRzJyaElGS0FVPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NTUzNDkwCWZpbGU6RGV2SG9zdC5hcHAudGFyLmd6CXZlcnNpb246MC4xLjIKRC9oY1FJVnYxUSs4Uk9yZDNJcjdNdWRuWFdTcDB2V0M2M2JCWHRheUpNQ2xaYmk1V3hBQTRMK20wQ0tXd0VuM1ppNVVrNGc5a0dOL1RBS0hQVTcwQ1E9PQo=",
-      "url": "https://github.com/mandytechnologies/devhost/releases/download/v0.1.2/DevHost_0.1.2_universal.app.tar.gz"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUVVBLcUZWR2M3QUo0L1pud2YyVk16SFNsdXFuYk9Kblo5NFJ3b2NoZXE0U0RhWGl5Q1BzN0FDMmV0M2ZkVEhYajYvMmRkM3hWamIrSVV3ZWhVSE54Z2NNbWtURzRsWEFNPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NTU2NTE2CWZpbGU6RGV2SG9zdC5hcHAudGFyLmd6CXZlcnNpb246MC4xLjMKNEVURlpGYmJnOXROanhtZU0yWHhmRkNGUVlkNDRHQWc5TUxVUVhGMVVLQzV6Q1hINnhNOHBxeHUrK1ZmQ1pOQzBsc3YyR09qU0JwbE1KTHVFNWRQQ1E9PQo=",
+      "url": "https://github.com/mandytechnologies/devhost/releases/download/v0.1.3/DevHost_0.1.3_universal.app.tar.gz"
     }
   }
 }

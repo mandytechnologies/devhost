@@ -181,11 +181,31 @@ async function loadSettings() {
   if (S.page === 'settings') render();
 }
 
+// ---------- theme ----------
+
+const THEMES = [['system', 'System default', 'Matches your Mac'], ['light', 'Light', ''], ['dark', 'Dark', '']];
+function getTheme() { try { return localStorage.getItem('devhost-theme') || 'system'; } catch (_) { return 'system'; } }
+function applyTheme() {
+  const t = getTheme();
+  const dark = t === 'dark' || (t === 'system' && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+  document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+}
+function setTheme(t) {
+  try { localStorage.setItem('devhost-theme', t); } catch (_) {}
+  applyTheme();
+  render();
+}
+applyTheme();
+if (window.matchMedia) window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', applyTheme);
+
 function pageSettings() {
   const s = S.settings || { launch_at_login: false, auto_update: false };
   const row = (key, title, text) => `<div class="line"><div class="grow"><div class="t">${title}</div><div class="s">${text}</div></div><button class="switch ${s[key] ? 'on' : ''}" role="switch" aria-checked="${!!s[key]}" aria-label="${title}" data-appset="${key}"></button></div>`;
   return `<div class="head" data-tauri-drag-region><div data-tauri-drag-region><h1>Settings</h1><div class="sub">How DevHost itself behaves</div></div></div>
     <div class="scroll"><div class="body">
+      <div class="sec">Appearance</div>
+      <div class="line"><div class="grow"><div class="t">Theme</div><div class="s">Choose a light or dark look, or follow your Mac.</div></div>
+        <div class="seg" role="radiogroup" aria-label="Theme">${THEMES.map(([id, label]) => `<button class="${getTheme() === id ? 'on' : ''}" role="radio" aria-checked="${getTheme() === id}" data-theme-pick="${id}">${label}</button>`).join('')}</div></div>
       <div class="sec">Startup</div>
       ${row('launch_at_login', 'Open DevHost when I log in', 'DevHost opens when you sign in to your Mac, so it can check for updates and start in the menu bar.')}
       <div class="sec">Updates</div>
@@ -758,6 +778,8 @@ function onDocClick(e) {
 
   const nav = get('data-nav');
   if (nav) { S.page = nav; closePanel(); render(); if (nav === 'services') { loadChecks(); loadComponents(); } if (nav === 'apache') loadApache(); if (nav === 'search') loadSearch(); if (nav === 'databases') loadDbs(); if (nav === 'mysql' || nav === 'ports') loadCfg(); if (nav === 'settings') loadSettings(); return; }
+  const themePick = get('data-theme-pick');
+  if (themePick) return setTheme(themePick);
   const appset = get('data-appset');
   if (appset) return toggleSetting(appset);
   if (t.closest('[data-checkupdate]')) return checkUpdate(true);

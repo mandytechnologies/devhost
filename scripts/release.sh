@@ -41,16 +41,21 @@ rustup target add aarch64-apple-darwin x86_64-apple-darwin
 cd "$ROOT/crates/devhost-app"
 export TAURI_SIGNING_PRIVATE_KEY="$(cat "$KEY")"
 export TAURI_SIGNING_PRIVATE_KEY_PASSWORD="${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}"
-cargo tauri build --target universal-apple-darwin --config '{"bundle":{"createUpdaterArtifacts":true}}'
+# Only the .app and its signed update archive are built by Tauri. Its own dmg step needs Finder
+# permission and often fails, so the dmg is made below with hdiutil.
+cargo tauri build --target universal-apple-darwin --bundles app --config '{"bundle":{"createUpdaterArtifacts":true}}'
 
 OUT="$ROOT/target/universal-apple-darwin/release/bundle"
 DEST="$ROOT/release"
 rm -rf "$DEST"; mkdir -p "$DEST"
 TARBALL="$(ls "$OUT"/macos/*.app.tar.gz | head -1)"
-DMG="$(ls "$OUT"/dmg/*.dmg | head -1)"
 cp "$TARBALL" "$DEST/DevHost_${VER}_universal.app.tar.gz"
 cp "$TARBALL.sig" "$DEST/DevHost_${VER}_universal.app.tar.gz.sig"
-cp "$DMG" "$DEST/DevHost_${VER}_universal.dmg"
+STAGE="$(mktemp -d)"
+cp -R "$OUT/macos/DevHost.app" "$STAGE/"
+ln -s /Applications "$STAGE/Applications"
+hdiutil create -volname "DevHost" -srcfolder "$STAGE" -ov -format UDZO "$DEST/DevHost_${VER}_universal.dmg" >/dev/null
+rm -rf "$STAGE"
 
 # latest.json: what installed apps read to learn that a new version exists.
 python3 - "$DEST" "$VER" "$REPO" "$NOTES" <<'PY'

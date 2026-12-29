@@ -396,7 +396,7 @@ function openAdd() {
     <div class="two"><div class="f"><label>PHP version</label><select id="a-php">${S.php.map((v) => `<option ${v === f.php ? 'selected' : ''}>${v}</option>`).join('')}</select></div>
     <div class="f"><label>Public folder <span style="font-weight:400;color:var(--muted)">(optional)</span></label><input class="field" id="a-docroot" placeholder="public" autocomplete="off" spellcheck="false"></div></div>
     <div class="f"><label>Database <span style="font-weight:400;color:var(--muted)">(optional)</span></label><select id="a-db"><option value="">New database (named after the site)</option>${(S.dbs || []).filter((d) => /^[A-Za-z0-9_]+$/.test(d.name)).map((d) => `<option value="${esc(d.name)}">${esc(d.name)}${d.site ? ' (used by ' + esc(d.site) + ')' : ''}</option>`).join('')}</select>
-      <div class="hint">Pick one you already imported, such as a database copied from MAMP.</div></div>
+      <div class="hint">Pick one you already imported.</div></div>
     <div class="f"><div class="toggle-row"><button class="switch on" id="a-https" role="switch" aria-checked="true" aria-label="Use HTTPS"></button><span>Use trusted HTTPS</span></div>
       <div class="hint">DevHost makes a certificate your browser trusts. macOS may ask for your password the first time.</div></div>
     <div class="acts"><button class="btn ghost" data-close>Cancel</button><button class="btn" id="a-go">Add and start</button></div></div>`;

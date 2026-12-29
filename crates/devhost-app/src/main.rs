@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
-use tauri::{AppHandle, Manager, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, WindowEvent};
 use tauri_plugin_updater::UpdaterExt;
 
 /// Only one start/stop/setup runs at a time, so two clicks cannot fight over the same files.
@@ -603,6 +603,15 @@ fn updates_configured(app: &AppHandle) -> bool {
     !key.is_empty() && !key.starts_with("REPLACE") && has_url
 }
 
+/// The newer version found by the last check, so installing does not have to look again.
+static PENDING_UPDATE: Mutex<Option<tauri_plugin_updater::Update>> = Mutex::new(None);
+
+#[derive(Serialize, Clone)]
+struct UpdateProgress {
+    done: u64,
+    total: Option<u64>,
+}
+
 #[tauri::command]
 async fn check_update(app: AppHandle) -> Result<UpdateInfo, String> {
     let current = app.package_info().version.to_string();
@@ -612,10 +621,19 @@ async fn check_update(app: AppHandle) -> Result<UpdateInfo, String> {
     }
     let updater = app.updater().map_err(|e| e.to_string())?;
     match updater.check().await {
-        Ok(Some(u)) => Ok(UpdateInfo { configured: true, current, available: true, version: Some(u.version.clone()), notes: u.body.clone() }),
-        Ok(None) => Ok(none(true)),
-        // No release has been published yet (GitHub has no latest.json): nothing newer exists.
-        Err(e) if e.to_string().contains("valid release JSON") => Ok(none(true)),
+        Ok(Some(u)) => {
+            let info = UpdateInfo { configured: true, current, available: true, version: Some(u.version.clone()), notes: u.body.clone() };
+            if let Ok(mut slot) = PENDING_UPDATE.lock() {
+                *slot = Some(u);
+            }
+            Ok(info)
+        }
+        Ok(None) => {
+            if let Ok(mut slot) = PENDING_UPDATE.lock() {
+                *slot = None;
+            }
+            Ok(none(true))
+        }
         Err(e) => Err(format!("Could not check for updates: {e}")),
     }
 }
@@ -626,14 +644,36 @@ async fn install_update(app: AppHandle) -> Result<(), String> {
     if !updates_configured(&app) {
         return Err("Updates are not set up yet.".into());
     }
-    let updater = app.updater().map_err(|e| e.to_string())?;
-    let Some(update) = updater.check().await.map_err(|e| format!("Could not check for updates: {e}"))? else {
-        return Err("DevHost is already up to date.".into());
+    let cached = PENDING_UPDATE.lock().ok().and_then(|mut slot| slot.take());
+    let update = match cached {
+        Some(u) => u,
+        None => {
+            let updater = app.updater().map_err(|e| e.to_string())?;
+            match updater.check().await.map_err(|e| format!("Could not check for updates: {e}"))? {
+                Some(u) => u,
+                None => return Err("DevHost is already up to date.".into()),
+            }
+        }
     };
+    let mut done: u64 = 0;
+    let progress_app = app.clone();
     update
-        .download_and_install(|_, _| {}, || {})
+        .download_and_install(
+            move |chunk, total| {
+                done += chunk as u64;
+                let _ = progress_app.emit("update-progress", UpdateProgress { done, total });
+            },
+            || {},
+        )
         .await
-        .map_err(|e| format!("The update could not be installed: {e}"))?;
+        .map_err(|e| {
+            let text = e.to_string();
+            if text.contains("AppTranslocation") || text.contains("Read-only file system") {
+                "DevHost is running from a temporary read-only copy. Quit it, drag DevHost into the Applications folder, open it from there and try again.".to_string()
+            } else {
+                format!("The update could not be installed: {text}")
+            }
+        })?;
     // Stop the services cleanly; the new version starts them again when you press Start services.
     let _ = blocking(|| {
         let p = Paths::discover()?;

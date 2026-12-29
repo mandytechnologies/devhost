@@ -18,7 +18,7 @@ CONF="$ROOT/crates/devhost-app/tauri.conf.json"
 [ -f "$KEY" ] || { echo "No signing key at $KEY. Run ./scripts/setup-updates.sh first." >&2; exit 1; }
 grep -q "REPLACE_WITH_PUBLIC_KEY" "$CONF" && { echo "Updates are not set up. Run ./scripts/setup-updates.sh first." >&2; exit 1; }
 
-REPO="$(python3 -c "import json,re;e=json.load(open('$CONF'))['plugins']['updater']['endpoints'][0];m=re.match(r'https://github.com/([^/]+/[^/]+)/',e);print(m.group(1) if m else '')")"
+REPO="$(python3 -c "import json,re;e=json.load(open('$CONF'))['plugins']['updater']['endpoints'][0];m=re.match(r'https://(?:github.com|raw.githubusercontent.com)/([^/]+/[^/]+)/',e);print(m.group(1) if m else '')")"
 [ -n "$REPO" ] || { echo "The update address in tauri.conf.json is not a GitHub address." >&2; exit 1; }
 
 # Same version everywhere: the app, the command line tool, the engine.
@@ -80,7 +80,7 @@ if command -v gh >/dev/null 2>&1; then
   read ANSWER
   if [ "$ANSWER" = "y" ] || [ "$ANSWER" = "Y" ]; then
     gh release create "v$VER" "$DEST"/DevHost_${VER}_universal.dmg "$DEST"/DevHost_${VER}_universal.app.tar.gz "$DEST"/DevHost_${VER}_universal.app.tar.gz.sig "$DEST"/latest.json \
-      --repo "$REPO" --title "DevHost $VER" --notes "$NOTES"
+      --repo "$REPO" --title "DevHost $VER" --notes "$NOTES" --latest
     echo "Published. Installed copies of DevHost will offer this update."
     exit 0
   fi

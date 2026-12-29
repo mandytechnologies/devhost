@@ -209,6 +209,15 @@ S.update = S.update || null;
 function verHtml() {
   const u = S.update;
   const v = S.ver ? `Version ${esc(S.ver)}` : 'DevHost';
+  if (S.installing) {
+    const p = S.updProgress;
+    const pct = p && p.total ? Math.min(100, Math.round((p.done / p.total) * 100)) : null;
+    const mb = p ? (p.done / 1048576).toFixed(0) : '0';
+    return `<div class="ver">${v}</div>
+      <div class="upd"><b>${pct === null ? 'Downloading…' : `Downloading… ${pct}%`}</b>
+      <div class="bar"><i style="width:${pct === null ? 8 : pct}%"></i></div>
+      <span class="s">${mb} MB. DevHost restarts when it is done.</span></div>`;
+  }
   if (u && u.available) {
     return `<div class="ver">${v}</div>
       <div class="upd"><b>Version ${esc(u.version)} is available</b>
@@ -232,10 +241,18 @@ async function checkUpdate(manual) {
 }
 
 async function installUpdate() {
-  toast('Updating DevHost. It will restart when the download is done.');
+  if (S.installing) return;
+  S.installing = true; S.updProgress = null; paintVer();
   try { await invoke('install_update'); }
   catch (e) { toast(String(e), true); }
+  S.installing = false; paintVer();
 }
+
+// Download progress from the engine: shown in the sidebar box.
+try {
+  const ev = window.__TAURI__ && window.__TAURI__.event;
+  if (ev) ev.listen('update-progress', (e) => { S.updProgress = e.payload; paintVer(); });
+} catch (_) {}
 
 function banner() {
   const el = $('#banner');

@@ -13,8 +13,9 @@ if [ -z "$REPO" ] || [ "${REPO#*/}" = "$REPO" ]; then
   exit 1
 fi
 KEY="$HOME/.devhost-updater.key"
-CONF="$(dirname "$0")/../crates/devhost-app/tauri.conf.json"
-cd "$(dirname "$0")/../crates/devhost-app"
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+CONF="$ROOT/crates/devhost-app/tauri.conf.json"
+cd "$ROOT/crates/devhost-app"
 
 if ! command -v cargo >/dev/null 2>&1; then
   echo "Rust is not installed. See the README, then run this again." >&2

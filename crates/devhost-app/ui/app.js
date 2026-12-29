@@ -215,7 +215,7 @@ function verHtml() {
     const mb = p ? (p.done / 1048576).toFixed(0) : '0';
     return `<div class="ver">${v}</div>
       <div class="upd"><b>${pct === null ? 'Downloading…' : `Downloading… ${pct}%`}</b>
-      <div class="bar"><i style="width:${pct === null ? 8 : pct}%"></i></div>
+      <div class="pbar"><i style="width:${pct === null ? 8 : pct}%"></i></div>
       <span class="s">${mb} MB. DevHost restarts when it is done.</span></div>`;
   }
   if (u && u.available) {

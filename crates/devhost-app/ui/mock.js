@@ -36,6 +36,8 @@
   const handlers = {
     list_sites: async () => sites.map(view),
     app_version: async () => '0.1.0',
+    get_app_settings: async () => ({ ...(window.__appset || { launch_at_login: false, auto_update: false }) }),
+    set_app_settings: async (a) => { await wait(200); window.__appset = { launch_at_login: a.launchAtLogin, auto_update: a.autoUpdate }; return { ...window.__appset }; },
     check_update: async () => { await wait(700); return { configured: true, current: '0.1.0', available: true, version: '0.2.0', notes: 'Aliases, faster start' }; },
     install_update: async () => { await wait(1500); throw 'Preview only: nothing was installed.'; },
     services: async () => ({ web: state.on && !notReady && sites.length > 0, php: state.on && !notReady && sites.length > 0, db: state.on && !notReady, mail: state.on && !notReady && mailOn, mail_enabled: mailOn, search: !!srch.running, search_enabled: !!srch.enabled, ready: !notReady }),

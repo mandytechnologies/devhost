@@ -39,19 +39,21 @@ const ICON = {
   apache: '<path d="M12 3 4 7v5c0 4.4 3.4 8.2 8 9 4.6-.8 8-4.6 8-9V7z"/><path d="M9 12l2 2 4-4"/>',
   mysql: '<ellipse cx="12" cy="6" rx="8" ry="3"/><path d="M4 6v6c0 1.7 3.6 3 8 3s8-1.3 8-3V6M4 12v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6"/>',
   ports: '<path d="M7 4v16M7 4 4 7M7 4l3 3M17 20V4M17 20l-3-3M17 20l3-3"/>',
+  settings: '<path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/>',
   logs: '<path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4M9 12h6M9 16h6"/>',
 };
-const NAV = [['sites', 'Sites'], ['services', 'Services'], ['databases', 'Databases'], ['mail', 'Mail catcher'], ['search', 'Search'], ['apache', 'Apache'], ['mysql', 'MySQL'], ['ports', 'Ports'], ['logs', 'Logs']];
+const NAV = [['sites', 'Sites'], ['services', 'Services'], ['databases', 'Databases'], ['mail', 'Mail catcher'], ['search', 'Search'], ['apache', 'Apache'], ['mysql', 'MySQL'], ['ports', 'Ports'], ['logs', 'Logs'], ['settings', 'Settings']];
 
 // ---------- helpers ----------
 
-function toast(msg, isErr = false) {
+function toast(msg, isErr = false, ttl = 0) {
   const el = document.createElement('div');
   el.className = 'toast' + (isErr ? ' err' : '');
   el.innerHTML = `<div>${esc(msg)}</div><button aria-label="Dismiss">×</button>`;
   el.querySelector('button').onclick = () => el.remove();
   $('#toast-root').appendChild(el);
-  if (!isErr) setTimeout(() => el.remove(), 4500);
+  // Errors stay until closed (so they can be read or copied) unless the caller gives a time.
+  if (ttl || !isErr) setTimeout(() => el.remove(), ttl || 4500);
 }
 
 // ---------- button loaders ----------
@@ -166,6 +168,39 @@ function renderSidebar() {
     <div id="verbox">${verHtml()}</div>`;
 }
 
+// ---------- app settings ----------
+
+S.settings = S.settings || null;
+
+async function loadSettings() {
+  try { S.settings = await invoke('get_app_settings'); } catch (_) { S.settings = S.settings || { launch_at_login: false, auto_update: false }; }
+  if (S.page === 'settings') render();
+}
+
+function pageSettings() {
+  const s = S.settings || { launch_at_login: false, auto_update: false };
+  const row = (key, title, text) => `<div class="line"><div class="grow"><div class="t">${title}</div><div class="s">${text}</div></div><button class="switch ${s[key] ? 'on' : ''}" role="switch" aria-checked="${!!s[key]}" aria-label="${title}" data-appset="${key}"></button></div>`;
+  return `<div class="head" data-tauri-drag-region><div data-tauri-drag-region><h1>Settings</h1><div class="sub">How DevHost itself behaves</div></div></div>
+    <div class="scroll"><div class="body">
+      <div class="sec">Startup</div>
+      ${row('launch_at_login', 'Open DevHost when I log in', 'DevHost opens when you sign in to your Mac, so it can check for updates and start in the menu bar.')}
+      <div class="sec">Updates</div>
+      ${row('auto_update', 'Install updates automatically', 'When a new version is found, DevHost downloads it and restarts at once. Your services stop for a few seconds, then start again when you press Start services.')}
+      <div class="card"><p>Version ${esc(S.ver || '')}. DevHost looks for updates when it opens and every 6 hours. You can also press <b>Check for updates</b> at the bottom of the sidebar.</p></div>
+    </div></div>`;
+}
+
+async function toggleSetting(key) {
+  const cur = S.settings || { launch_at_login: false, auto_update: false };
+  const next = { ...cur, [key]: !cur[key] };
+  try {
+    S.settings = await invoke('set_app_settings', { launchAtLogin: next.launch_at_login, autoUpdate: next.auto_update });
+    toast(S.settings[key] ? 'Switched on' : 'Switched off');
+    if (key === 'auto_update' && S.settings.auto_update) checkUpdate(false);
+  } catch (e) { toast(String(e), true, 8000); }
+  render();
+}
+
 // ---------- app updates ----------
 
 S.ver = S.ver || '';
@@ -190,13 +225,14 @@ async function checkUpdate(manual) {
     const u = await invoke('check_update');
     S.update = u;
     paintVer();
+    if (u.available && S.settings && S.settings.auto_update) return installUpdate();
     if (u.available) toast(`DevHost ${u.version} is available`);
-    else if (manual) toast(u.configured ? 'DevHost is up to date' : 'Updates are not set up yet. Run scripts/setup-updates.sh (see the README).', !u.configured);
-  } catch (e) { if (manual) toast(String(e), true); }
+    else if (manual) toast(u.configured ? 'You are already up to date. Check again later.' : 'Updates are not set up yet. Run scripts/setup-updates.sh (see the README).', !u.configured, 6000);
+  } catch (e) { if (manual) toast(String(e), true, 6000); }
 }
 
 async function installUpdate() {
-  toast('Downloading the update. DevHost will restart when it is done.');
+  toast('Updating DevHost. It will restart when the download is done.');
   try { await invoke('install_update'); }
   catch (e) { toast(String(e), true); }
 }
@@ -222,7 +258,7 @@ function render() {
   const keep = $('#page .scroll');
   const top = keep ? keep.scrollTop : 0;
   const same = keep && keep.dataset.page === S.page;
-  const pages = { sites: pageSites, services: pageServices, databases: pageDatabases, mail: pageMail, search: pageSearch, apache: pageApache, mysql: pageMysql, ports: pagePorts, logs: pageLogs };
+  const pages = { sites: pageSites, services: pageServices, databases: pageDatabases, mail: pageMail, search: pageSearch, apache: pageApache, mysql: pageMysql, ports: pagePorts, logs: pageLogs, settings: pageSettings };
   $('#page').innerHTML = pages[S.page]();
   const next = $('#page .scroll');
   if (next) {
@@ -700,7 +736,9 @@ function onDocClick(e) {
   const get = (attr) => { const el = t.closest(`[${attr}]`); return el ? el.getAttribute(attr) : null; };
 
   const nav = get('data-nav');
-  if (nav) { S.page = nav; closePanel(); render(); if (nav === 'services') { loadChecks(); loadComponents(); } if (nav === 'apache') loadApache(); if (nav === 'search') loadSearch(); if (nav === 'databases') loadDbs(); if (nav === 'mysql' || nav === 'ports') loadCfg(); return; }
+  if (nav) { S.page = nav; closePanel(); render(); if (nav === 'services') { loadChecks(); loadComponents(); } if (nav === 'apache') loadApache(); if (nav === 'search') loadSearch(); if (nav === 'databases') loadDbs(); if (nav === 'mysql' || nav === 'ports') loadCfg(); if (nav === 'settings') loadSettings(); return; }
+  const appset = get('data-appset');
+  if (appset) return toggleSetting(appset);
   if (t.closest('[data-checkupdate]')) return checkUpdate(true);
   if (t.closest('[data-installupdate]')) return installUpdate();
   if (t.closest('[data-add]')) return openAdd();
@@ -846,6 +884,7 @@ document.addEventListener('keydown', (e) => {
 (async function init() {
   try { S.php = await invoke('php_versions'); } catch (_) {}
   try { S.ver = await invoke('app_version'); } catch (_) {}
+  await loadSettings();
   render();
   await refresh();
   setInterval(() => { if (!Object.keys(S.busy).length && !S.pending) refresh(); }, 4000);

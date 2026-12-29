@@ -102,6 +102,9 @@ uploads the `.dmg`, the signed update archive and `latest.json` to a GitHub rele
 Without the GitHub CLI (`gh`) it leaves the files in `./release/` for you to upload by hand.
 Until the setup script has run, the button says that updates are not set up yet.
 
+In **Settings** you can switch on **Open DevHost when I log in** (a login item in `~/Library/LaunchAgents`) and
+**Install updates automatically** (a new version is downloaded and DevHost restarts at once).
+
 ## Apache modules and log file
 
 The **Apache** page in the app lists every module your Apache has, with a checkbox for each, and lets you

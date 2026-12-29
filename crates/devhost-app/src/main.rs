@@ -498,6 +498,82 @@ async fn remove_alias(name: String, address: String) -> Result<SiteStatus, Strin
     .await
 }
 
+// ---------- app settings ----------
+
+#[derive(Serialize, Deserialize, Default, Clone)]
+struct AppSettings {
+    /// Open DevHost when the person logs in to the Mac.
+    #[serde(default)]
+    launch_at_login: bool,
+    /// Install a new version as soon as it is found, then restart.
+    #[serde(default)]
+    auto_update: bool,
+}
+
+fn settings_file() -> Result<std::path::PathBuf, String> {
+    Ok(Paths::discover().map_err(|e| e.to_string())?.home.join("app-settings.json"))
+}
+
+fn read_settings() -> AppSettings {
+    settings_file()
+        .ok()
+        .and_then(|f| std::fs::read_to_string(f).ok())
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn login_item_file() -> Result<std::path::PathBuf, String> {
+    let home = std::env::var("HOME").map_err(|_| "HOME is not set".to_string())?;
+    Ok(std::path::PathBuf::from(home).join("Library/LaunchAgents/com.devhost.app.plist"))
+}
+
+/// The DevHost.app folder this program runs from, or an error when it runs outside an app bundle.
+fn app_bundle_path() -> Result<std::path::PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    exe.ancestors()
+        .find(|p| p.extension().map(|e| e == "app").unwrap_or(false))
+        .map(|p| p.to_path_buf())
+        .ok_or_else(|| "Open DevHost from the Applications folder first, then switch this on.".to_string())
+}
+
+fn set_login_item(on: bool) -> Result<(), String> {
+    let file = login_item_file()?;
+    if !on {
+        match std::fs::remove_file(&file) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(format!("Could not remove the login item: {e}")),
+        }
+    }
+    let app = app_bundle_path()?;
+    let path = app.to_string_lossy().replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    let plist = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n  <key>Label</key><string>com.devhost.app</string>\n  <key>ProgramArguments</key>\n  <array><string>/usr/bin/open</string><string>-a</string><string>{path}</string></array>\n  <key>RunAtLoad</key><true/>\n</dict>\n</plist>\n"
+    );
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(&file, plist).map_err(|e| format!("Could not set up the login item: {e}"))
+}
+
+#[tauri::command]
+async fn get_app_settings() -> Result<AppSettings, String> {
+    let mut s = read_settings();
+    // The login item file is the truth: the person may have removed it by hand.
+    s.launch_at_login = login_item_file().map(|f| f.exists()).unwrap_or(false);
+    Ok(s)
+}
+
+#[tauri::command]
+async fn set_app_settings(launch_at_login: bool, auto_update: bool) -> Result<AppSettings, String> {
+    set_login_item(launch_at_login)?;
+    let s = AppSettings { launch_at_login, auto_update };
+    let file = settings_file()?;
+    let text = serde_json::to_string_pretty(&s).map_err(|e| e.to_string())?;
+    std::fs::write(file, text).map_err(|e| format!("Could not save the settings: {e}"))?;
+    Ok(s)
+}
+
 // ---------- app updates ----------
 
 #[derive(Serialize)]
@@ -535,9 +611,12 @@ async fn check_update(app: AppHandle) -> Result<UpdateInfo, String> {
         return Ok(none(false));
     }
     let updater = app.updater().map_err(|e| e.to_string())?;
-    match updater.check().await.map_err(|e| format!("Could not check for updates: {e}"))? {
-        Some(u) => Ok(UpdateInfo { configured: true, current, available: true, version: Some(u.version.clone()), notes: u.body.clone() }),
-        None => Ok(none(true)),
+    match updater.check().await {
+        Ok(Some(u)) => Ok(UpdateInfo { configured: true, current, available: true, version: Some(u.version.clone()), notes: u.body.clone() }),
+        Ok(None) => Ok(none(true)),
+        // No release has been published yet (GitHub has no latest.json): nothing newer exists.
+        Err(e) if e.to_string().contains("valid release JSON") => Ok(none(true)),
+        Err(e) => Err(format!("Could not check for updates: {e}")),
     }
 }
 
@@ -681,6 +760,8 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             app_version,
+            get_app_settings,
+            set_app_settings,
             check_update,
             install_update,
             list_sites,

@@ -175,6 +175,27 @@ impl Runner {
         Ok(())
     }
 
+    /// Like `run_to_file`, with extra environment variables, and the command's own
+    /// error message when it fails (the desktop app has no terminal to show it).
+    pub fn run_to_file_env(&self, program: &str, args: &[&str], env: &[(String, String)], file: &Path) -> Result<()> {
+        self.echo(program, args, &format!(" > {}", file.display()));
+        if self.dry_run {
+            return Ok(());
+        }
+        let out = File::create(file).with_context(|| format!("could not create {}", file.display()))?;
+        let result = Command::new(program)
+            .args(args)
+            .envs(env.iter().map(|(k, v)| (k, v)))
+            .stdout(Stdio::from(out))
+            .stderr(Stdio::piped())
+            .output()
+            .with_context(|| format!("could not run '{program}'"))?;
+        if !result.status.success() {
+            bail!("{}", String::from_utf8_lossy(&result.stderr).trim());
+        }
+        Ok(())
+    }
+
     /// Feed text to the command's standard input (output hidden).
     pub fn run_stdin_text(&self, program: &str, args: &[&str], text: &str) -> Result<()> {
         self.echo(program, args, " < (generated text)");

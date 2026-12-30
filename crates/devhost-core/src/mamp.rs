@@ -8,6 +8,7 @@ use crate::registry::Registry;
 use crate::runtime::Runner;
 use anyhow::{bail, Context, Result};
 use std::fs;
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_CONF_DIR: &str = "/Library/Application Support/appsolute/MAMP PRO/conf";
@@ -104,7 +105,7 @@ pub fn wp_database(folder: &Path) -> Option<String> {
     None
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct ImportLine {
     pub domain: String,
     pub folder: PathBuf,
@@ -112,6 +113,8 @@ pub struct ImportLine {
     pub database: Option<String>,
     pub status: String,
     pub ok: bool,
+    /// True when importing adds something for this site (the site itself or new aliases).
+    pub changes: bool,
 }
 
 /// Look at MAMP Pro's hosts and (when `apply`) add each one to DevHost.
@@ -136,6 +139,7 @@ pub fn import(paths: &Paths, r: &Runner, conf_dir: &Path, apply: bool) -> Result
             database: database.clone(),
             status: String::new(),
             ok: true,
+            changes: false,
         };
         if !h.folder.is_dir() {
             line.status = "skipped: folder not found".into();
@@ -151,6 +155,7 @@ pub fn import(paths: &Paths, r: &Runner, conf_dir: &Path, apply: bool) -> Result
                 let used = reg.domains();
                 let fresh: Vec<String> = h.aliases.iter().filter(|a| !used.contains(a)).cloned().collect();
                 if !fresh.is_empty() {
+                    line.changes = true;
                     line.status = format!("already in DevHost, {} alias(es) {}", fresh.len(), if apply { "added" } else { "to add" });
                     if apply {
                         let file = e.root.join(CONFIG_FILE);
@@ -160,6 +165,7 @@ pub fn import(paths: &Paths, r: &Runner, conf_dir: &Path, apply: bool) -> Result
                                 c.save(&file)?;
                             } else {
                                 line.status = "already in DevHost (aliases not added)".into();
+                                line.changes = false;
                             }
                         }
                     }
@@ -196,6 +202,7 @@ pub fn import(paths: &Paths, r: &Runner, conf_dir: &Path, apply: bool) -> Result
         } else {
             "ready".into()
         };
+        line.changes = true;
         if apply {
             if !cfg_path.exists() {
                 cfg.save(&cfg_path)?;
@@ -203,6 +210,7 @@ pub fn import(paths: &Paths, r: &Runner, conf_dir: &Path, apply: bool) -> Result
             if let Err(e) = reg.register(&cfg, &h.folder) {
                 line.status = format!("skipped: {e}");
                 line.ok = false;
+                line.changes = false;
             } else if !changed {
                 line.status = "added".into();
             } else {
@@ -213,9 +221,204 @@ pub fn import(paths: &Paths, r: &Runner, conf_dir: &Path, apply: bool) -> Result
     }
     if apply {
         reg.save(paths)?;
-        engine::sync_hosts(r, &reg)?;
+        engine::sync_hosts(r, &reg).context("the sites were added, but /etc/hosts was not updated. Press Start services to try again")?;
     }
     Ok(lines)
+}
+
+// ---------- databases ----------
+
+/// MAMP's MySQL sockets, and the ports to try when neither socket answers.
+const MAMP_SOCKETS: [&str; 2] = ["/Applications/MAMP/tmp/mysql/mysql.sock", "/Library/Application Support/appsolute/MAMP PRO/tmp/mysql/mysql.sock"];
+const MAMP_PORTS: [u16; 3] = [8889, 3306, 3307];
+const MAMP_LIBS: [&str; 2] = ["/Applications/MAMP/Library/bin", "/Applications/MAMP PRO.app/Contents/Resources/Library/bin"];
+/// Databases that belong to MySQL or MAMP itself.
+const NOT_COPIED: [&str; 5] = ["information_schema", "performance_schema", "mysql", "sys", "phpmyadmin"];
+
+/// A running MAMP MySQL server and the client programs that talk to it.
+#[derive(Debug, Clone)]
+pub struct MampServer {
+    pub bin: PathBuf,
+    /// How to reach it: `--socket=...`, or TCP host and port.
+    pub conn: Vec<String>,
+    pub password: String,
+}
+
+impl MampServer {
+    fn args(&self) -> Vec<String> {
+        let mut a = vec!["--no-defaults".to_string(), "-uroot".to_string()];
+        a.extend(self.conn.iter().cloned());
+        a
+    }
+
+    // The password travels in the environment so it never shows up in error messages.
+    fn env(&self) -> Vec<(String, String)> {
+        vec![("MYSQL_PWD".to_string(), self.password.clone())]
+    }
+
+    fn query(&self, r: &Runner, sql: &str) -> Result<String> {
+        let mut a = self.args();
+        a.extend(["-N".into(), "-B".into(), "-e".into(), sql.to_string()]);
+        let refs: Vec<&str> = a.iter().map(|x| x.as_str()).collect();
+        r.output_env(&self.bin.join("mysql").to_string_lossy(), &refs, &self.env())
+    }
+}
+
+fn client_dirs() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for lib in MAMP_LIBS {
+        for sub in ["mysql80/bin", "mysql57/bin", ""] {
+            let dir = Path::new(lib).join(sub);
+            if dir.join("mysql").is_file() && dir.join("mysqldump").is_file() {
+                out.push(dir);
+            }
+        }
+    }
+    out
+}
+
+/// Find MAMP's running MySQL. `own_port` is DevHost's MySQL port, which is never tried.
+fn find_server(r: &Runner, password: &str, own_port: u16) -> Result<MampServer> {
+    let dirs = client_dirs();
+    let Some(first) = dirs.first() else { bail!("could not find MAMP's MySQL programs. Is MAMP or MAMP Pro installed?") };
+    let mut tries: Vec<Vec<String>> = MAMP_SOCKETS.iter().filter(|s| Path::new(s).exists()).map(|s| vec![format!("--socket={s}")]).collect();
+    tries.extend(MAMP_PORTS.iter().filter(|p| **p != own_port).map(|p| vec!["--protocol=tcp".to_string(), "-h127.0.0.1".to_string(), format!("-P{p}")]));
+    let mut denied = false;
+    for conn in tries {
+        let mut server = MampServer { bin: first.clone(), conn, password: password.to_string() };
+        match server.query(r, "SELECT VERSION()") {
+            Ok(version) => {
+                // Use the client programs that match the server, when MAMP has both.
+                let want = if version.starts_with("5.7") { "mysql57" } else { "mysql80" };
+                if let Some(d) = dirs.iter().find(|d| d.to_string_lossy().contains(want)) {
+                    server.bin = d.clone();
+                }
+                return Ok(server);
+            }
+            Err(e) => denied |= e.to_string().contains("Access denied"),
+        }
+    }
+    if denied {
+        bail!("MAMP's MySQL did not accept that password");
+    }
+    bail!("MAMP's MySQL is not running. Start it in MAMP and try again")
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DbCopy {
+    pub name: String,
+    pub tables: u32,
+    pub mb: f64,
+    pub status: String,
+    pub ok: bool,
+    /// True when this database will be copied.
+    pub changes: bool,
+}
+
+/// MAMP's databases, and which of them DevHost does not have yet.
+pub fn list_with(paths: &Paths, r: &Runner, server: &MampServer) -> Result<Vec<DbCopy>> {
+    // Fails with a clear message when DevHost's MySQL is not running.
+    let mine = engine::list_databases(paths, r)?;
+    let skip = NOT_COPIED.map(|d| format!("'{d}'")).join(",");
+    let text = server.query(r, &format!(
+        "SELECT s.schema_name, COUNT(t.table_name), COALESCE(ROUND(SUM(t.data_length + t.index_length) / 1048576, 1), 0) \
+         FROM information_schema.schemata s LEFT JOIN information_schema.tables t ON t.table_schema = s.schema_name \
+         WHERE s.schema_name NOT IN ({skip}) GROUP BY s.schema_name ORDER BY s.schema_name"
+    ))?;
+    Ok(engine::parse_db_rows(&text)
+        .into_iter()
+        .map(|d| {
+            let have = mine.iter().find(|m| m.name.eq_ignore_ascii_case(&d.name)).map(|m| m.tables).unwrap_or(0);
+            let (status, ok, changes) = if d.name.starts_with('-') || d.name.contains(['/', '\\', '`']) {
+                ("skipped: this name is not supported".to_string(), false, false)
+            } else if have > 0 {
+                (format!("already in DevHost ({have} tables), left as it is"), true, false)
+            } else if d.tables == 0 {
+                ("empty in MAMP, nothing to copy".to_string(), true, false)
+            } else {
+                ("ready to copy".to_string(), true, true)
+            };
+            DbCopy { name: d.name, tables: d.tables, mb: d.mb, status, ok, changes }
+        })
+        .collect())
+}
+
+/// Old MySQL 5.7 dumps name an SQL mode that MySQL 8.4 refuses.
+fn drop_old_sql_mode(line: &[u8]) -> Vec<u8> {
+    const MODE: &str = "NO_AUTO_CREATE_USER";
+    match std::str::from_utf8(line) {
+        Ok(t) if t.contains("sql_mode") && t.contains(MODE) => {
+            t.replace(&format!("{MODE},"), "").replace(&format!(",{MODE}"), "").replace(MODE, "").into_bytes()
+        }
+        _ => line.to_vec(),
+    }
+}
+
+/// Copy the dump line by line, fixing old SQL modes. Fails when the dump is not complete.
+fn clean_dump(from: &Path, to: &Path) -> Result<()> {
+    let mut reader = BufReader::new(fs::File::open(from)?);
+    let mut writer = BufWriter::new(fs::File::create(to)?);
+    let (mut line, mut complete) = (Vec::new(), false);
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            break;
+        }
+        if line.starts_with(b"-- Dump completed") {
+            complete = true;
+        }
+        writer.write_all(&drop_old_sql_mode(&line))?;
+    }
+    writer.flush()?;
+    if !complete {
+        bail!("the export from MAMP did not finish");
+    }
+    Ok(())
+}
+
+/// Export one database from MAMP into `out_dir` and import it into DevHost.
+/// A database that already has tables in DevHost is never touched.
+pub fn copy_with(paths: &Paths, r: &Runner, server: &MampServer, name: &str, out_dir: &Path) -> Result<DbCopy> {
+    let Some(mut db) = list_with(paths, r, server)?.into_iter().find(|d| d.name == name) else {
+        bail!("MAMP has no database called '{name}'");
+    };
+    if !db.changes {
+        return Ok(db);
+    }
+    fs::create_dir_all(out_dir)?;
+    let raw = out_dir.join(format!("{name}.raw.sql"));
+    let file = out_dir.join(format!("{name}.sql"));
+    let dump = server.bin.join("mysqldump").to_string_lossy().into_owned();
+    let mut args = server.args();
+    args.extend(["--single-transaction", "--routines", "--triggers", "--events", "--default-character-set=utf8mb4", "--set-gtid-purged=OFF"].map(String::from));
+    // MySQL 8 clients ask a 5.7 server for statistics it does not have.
+    if r.output(&dump, &["--no-defaults", "--help"]).map(|h| h.contains("column-statistics")).unwrap_or(false) {
+        args.push("--column-statistics=0".into());
+    }
+    args.push(name.to_string());
+    let refs: Vec<&str> = args.iter().map(|x| x.as_str()).collect();
+    r.run_to_file_env(&dump, &refs, &server.env(), &raw).context("could not export it from MAMP")?;
+    clean_dump(&raw, &file)?;
+    fs::remove_file(&raw)?;
+    if let Err(e) = engine::db_import_to(paths, r, name, &file) {
+        // It was empty before, so remove the half-copied tables to allow another try.
+        let _ = engine::drop_database(paths, r, name);
+        return Err(e);
+    }
+    db.status = "copied".into();
+    Ok(db)
+}
+
+pub fn databases(paths: &Paths, r: &Runner, password: &str) -> Result<Vec<DbCopy>> {
+    let server = find_server(r, password, crate::settings::Settings::load(paths).mysql_port)?;
+    list_with(paths, r, &server)
+}
+
+/// Dumps are kept in `~/devhost-migration`, so nothing is lost if a copy needs repeating.
+pub fn copy_database(paths: &Paths, r: &Runner, password: &str, name: &str) -> Result<DbCopy> {
+    let server = find_server(r, password, crate::settings::Settings::load(paths).mysql_port)?;
+    let home = std::env::var_os("HOME").context("could not find your home folder")?;
+    copy_with(paths, r, &server, name, &Path::new(&home).join("devhost-migration"))
 }
 
 #[cfg(test)]
@@ -263,6 +466,24 @@ mod tests {
         let h = parse_hosts(SAMPLE);
         assert_eq!(h[0].php_minor(), ("8.2".to_string(), false));
         assert_eq!(h[1].php_minor(), ("8.1".to_string(), true));
+    }
+
+    #[test]
+    fn removes_the_old_sql_mode() {
+        let line = b"/*!50003 SET sql_mode = 'STRICT_TRANS_TABLES,NO_AUTO_CREATE_USER,NO_ENGINE_SUBSTITUTION' */ ;\n";
+        assert_eq!(drop_old_sql_mode(line), b"/*!50003 SET sql_mode = 'STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION' */ ;\n");
+        let data = b"INSERT INTO t VALUES ('NO_AUTO_CREATE_USER,');\n";
+        assert_eq!(drop_old_sql_mode(data), data);
+    }
+
+    #[test]
+    fn refuses_an_unfinished_dump() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (from, to) = (tmp.path().join("a.sql"), tmp.path().join("b.sql"));
+        fs::write(&from, "CREATE TABLE t (id int);\n").unwrap();
+        assert!(clean_dump(&from, &to).is_err());
+        fs::write(&from, "CREATE TABLE t (id int);\n-- Dump completed on 2026-12-30\n").unwrap();
+        assert!(clean_dump(&from, &to).is_ok());
     }
 
     #[test]

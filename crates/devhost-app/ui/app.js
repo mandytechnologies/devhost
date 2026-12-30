@@ -185,6 +185,112 @@ async function loadSettings() {
   if (S.page === 'settings') render();
 }
 
+// ---------- import from MAMP Pro ----------
+S.mamp = { busy: '', lines: null, error: '', conf: null, added: 0 };
+
+async function mampRun(apply) {
+  const m = S.mamp;
+  if (m.busy) return;
+  const pending = apply ? (m.lines || []).filter((l) => l.changes).length : 0;
+  m.busy = apply ? 'Adding sites…' : 'Reading MAMP Pro…';
+  m.error = '';
+  m.added = 0;
+  render();
+  try {
+    m.lines = await invoke('import_mamp', { apply, conf: m.conf });
+    if (apply) {
+      m.added = m.lines.filter((l) => l.changes).length;
+      toast(m.added ? `${m.added} site(s) imported` : 'Nothing was imported', m.added < pending);
+    }
+  } catch (e) {
+    m.error = String(e);
+    m.lines = null;
+  }
+  m.busy = '';
+  if (apply) await refresh();
+  if (S.page === 'settings') render();
+}
+
+async function mampChooseFolder() {
+  try {
+    const dir = await invoke('choose_mamp_conf');
+    if (dir) { S.mamp.conf = dir; mampRun(false); }
+  } catch (e) { toast(String(e), true); }
+}
+
+function mampSection() {
+  const m = S.mamp;
+  const lines = m.lines || [];
+  const count = lines.filter((l) => l.changes).length;
+  const done = m.lines && m.added > 0;
+  const rows = lines.map((l) => `<div class="line"><div class="grow"><div class="t">${esc(l.domain)}</div><div class="s mono">${esc(l.folder)}</div></div>
+      <div class="imp${l.ok ? '' : ' bad'}">PHP ${esc(l.php)} · ${esc(l.status)}</div></div>`).join('');
+  return `<div class="sec">Move from MAMP Pro</div>
+    <div class="line"><div class="grow"><div class="t">Import from MAMP Pro</div><div class="s">Bring your sites, folders, PHP versions and aliases into DevHost. You see the list before anything is added. MAMP Pro is not changed.</div></div>
+      <button class="btn" data-mamp="preview" ${m.busy ? 'disabled' : ''}>${m.busy ? esc(m.busy) : m.lines ? 'Read again' : 'Import from MAMP'}</button></div>
+    ${m.error ? `<div class="card" role="alert"><p>${esc(m.error)}</p><div class="stack" style="margin-top:10px"><button class="btn sm" data-mamp="folder">Choose MAMP Pro's conf folder</button></div></div>` : ''}
+    ${rows}
+    ${m.lines && !done && count ? `<div class="stack" style="margin-top:10px"><button class="btn" data-mamp="apply" ${m.busy ? 'disabled' : ''}>Add ${count} site${count === 1 ? '' : 's'}</button></div>` : ''}
+    ${m.lines && !done && !count ? '<div class="card"><p>There is nothing new to add.</p></div>' : ''}
+    ${done ? '<div class="card" role="status"><p>Done. Quit MAMP Pro, then press <b>Start services</b> on the Sites page. To copy the database contents, use <b>Import databases from MAMP</b> below.</p></div>' : ''}`;
+}
+
+S.mampDb = { busy: '', list: null, error: '', pass: 'root' };
+
+async function mampDbFind() {
+  const m = S.mampDb;
+  if (m.busy) return;
+  m.busy = 'Reading MAMP…';
+  m.error = '';
+  render();
+  try { m.list = await invoke('mamp_databases', { password: m.pass }); }
+  catch (e) { m.error = String(e); m.list = null; }
+  m.busy = '';
+  if (S.page === 'settings') render();
+}
+
+async function mampDbCopy() {
+  const m = S.mampDb;
+  if (m.busy) return;
+  const todo = (m.list || []).filter((d) => d.changes);
+  let copied = 0;
+  for (const [i, d] of todo.entries()) {
+    m.busy = `Copying ${i + 1} of ${todo.length}: ${d.name}…`;
+    d.status = 'copying…';
+    if (S.page === 'settings') render();
+    try {
+      Object.assign(d, await invoke('copy_mamp_database', { name: d.name, password: m.pass }));
+      if (d.status === 'copied') copied++;
+    } catch (e) {
+      d.status = `failed: ${e}`;
+      d.ok = false;
+    }
+    d.changes = false;
+  }
+  m.busy = '';
+  S.dbs = null;
+  toast(`Copied ${copied} of ${todo.length} database(s)`, copied < todo.length);
+  if (S.page === 'settings') render();
+}
+
+function mampDbSection() {
+  const m = S.mampDb;
+  const list = m.list || [];
+  const count = list.filter((d) => d.changes).length;
+  const rows = list.map((d) => `<div class="line"><div class="grow"><div class="t">${esc(d.name)}</div><div class="s">${d.tables} tables · ${d.mb} MB</div></div>
+      <div class="imp${d.ok ? '' : ' bad'}">${esc(d.status)}</div></div>`).join('');
+  return `<div class="line"><div class="grow"><div class="t">Import databases from MAMP</div><div class="s">Copies the tables and content. Start MySQL in MAMP, and press Start services in DevHost first. Databases that already have tables in DevHost are left as they are.</div></div>
+      <label class="s" for="mamp-pass">MAMP password</label><input id="mamp-pass" type="password" value="${esc(m.pass)}" style="width:110px" ${m.busy ? 'disabled' : ''}>
+      <button class="btn" data-mamp="dbfind" ${m.busy ? 'disabled' : ''}>${m.list ? 'Read again' : 'Find databases'}</button></div>
+    ${m.busy ? `<div class="card" role="status"><div class="t" style="font-weight:600">${esc(m.busy)}</div><div class="bar ind" aria-hidden="true"><span></span></div></div>` : ''}
+    ${m.error ? `<div class="card" role="alert"><p>${esc(m.error)}</p></div>` : ''}
+    ${rows}
+    ${count && !m.busy ? `<div class="stack" style="margin-top:10px"><button class="btn" data-mamp="dbcopy">Copy ${count} database${count === 1 ? '' : 's'}</button></div>` : ''}
+    ${m.list && !count && !m.busy ? '<div class="card"><p>There is nothing left to copy.</p></div>' : ''}`;
+}
+
+document.addEventListener('input', (e) => { if (e.target.id === 'mamp-pass') S.mampDb.pass = e.target.value; });
+
 // ---------- theme ----------
 
 const THEMES = [['system', 'System default', 'Matches your Mac'], ['light', 'Light', ''], ['dark', 'Dark', '']];
@@ -215,6 +321,8 @@ function pageSettings() {
       <div class="sec">Updates</div>
       ${row('auto_update', 'Install updates automatically', 'When a new version is found, DevHost downloads it and restarts at once. Your services stop for a few seconds, then start again when you press Start services.')}
       <div class="card"><p>Version ${esc(S.ver || '')}. DevHost looks for updates when it opens and every 6 hours. You can also press <b>Check for updates</b> at the bottom of the sidebar.</p></div>
+      ${mampSection()}
+      ${mampDbSection()}
     </div></div>`;
 }
 
@@ -846,6 +954,12 @@ function onDocClick(e) {
   if (themePick) return setTheme(themePick);
   const appset = get('data-appset');
   if (appset) return toggleSetting(appset);
+  const mamp = get('data-mamp');
+  if (mamp) {
+    if (mamp === 'dbfind') return mampDbFind();
+    if (mamp === 'dbcopy') return mampDbCopy();
+    return mamp === 'folder' ? mampChooseFolder() : mampRun(mamp === 'apply');
+  }
   if (t.closest('[data-checkupdate]')) return checkUpdate(true);
   if (t.closest('[data-installupdate]')) return installUpdate();
   if (t.closest('[data-add]')) return openAdd();

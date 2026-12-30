@@ -75,6 +75,38 @@ async fn choose_folder() -> Result<Option<String>, String> {
     blocking(|| app::choose_folder("Choose your website folder")).await
 }
 
+/// Preview (apply = false) or add (apply = true) the sites found in MAMP Pro.
+#[tauri::command]
+async fn import_mamp(apply: bool, conf: Option<String>) -> Result<Vec<devhost_core::mamp::ImportLine>, String> {
+    blocking(move || {
+        let _g = lock();
+        let conf = conf.unwrap_or_else(|| devhost_core::mamp::DEFAULT_CONF_DIR.to_string());
+        devhost_core::mamp::import(&Paths::discover()?, &runner(), std::path::Path::new(&conf), apply)
+    })
+    .await
+}
+
+/// MAMP's databases, for the preview.
+#[tauri::command]
+async fn mamp_databases(password: String) -> Result<Vec<devhost_core::mamp::DbCopy>, String> {
+    blocking(move || devhost_core::mamp::databases(&Paths::discover()?, &runner(), &password)).await
+}
+
+/// Copy one database from MAMP. The window calls this once per database to show progress.
+#[tauri::command]
+async fn copy_mamp_database(name: String, password: String) -> Result<devhost_core::mamp::DbCopy, String> {
+    blocking(move || {
+        let _g = lock();
+        devhost_core::mamp::copy_database(&Paths::discover()?, &runner(), &password, &name)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn choose_mamp_conf() -> Result<Option<String>, String> {
+    blocking(|| app::choose_folder("Choose MAMP Pro's conf folder")).await
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AddSiteArgs {
@@ -832,6 +864,10 @@ fn main() {
             doctor,
             php_versions,
             choose_folder,
+            import_mamp,
+            choose_mamp_conf,
+            mamp_databases,
+            copy_mamp_database,
             add_site,
             remove_site,
             set_php,

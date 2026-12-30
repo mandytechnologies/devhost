@@ -59,6 +59,18 @@
     ],
     php_versions: async () => ['8.1', '8.2', '8.3', '8.4', '8.5'],
     choose_folder: async () => '/Users/abdul/Sites/new-client',
+    choose_mamp_conf: async () => null,
+    mamp_databases: async () => { await wait(700); return [
+      { name: 'achs', tables: 24, mb: 48.2, status: 'ready to copy', ok: true, changes: true },
+      { name: 'bankw', tables: 61, mb: 215.4, status: 'ready to copy', ok: true, changes: true },
+      { name: 'blog', tables: 12, mb: 3.1, status: 'already in DevHost (12 tables), left as it is', ok: true, changes: false },
+    ]; },
+    copy_mamp_database: async ({ name }) => { await wait(900); return { name, tables: name === 'achs' ? 24 : 61, mb: name === 'achs' ? 48.2 : 215.4, status: 'copied', ok: true, changes: true }; },
+    import_mamp: async ({ apply }) => { await wait(900); return [
+      { domain: 'achsedu.local', folder: '/Users/abdul/Sites/achsedu', php: '8.2', database: 'achs', status: apply ? 'added' : 'ready', ok: true, changes: true },
+      { domain: 'bankw.local', folder: '/Users/abdul/Sites/bankw', php: '8.1', database: 'bankw', status: apply ? 'added, PHP 7.4.33 is not offered, using 8.1' : 'PHP 7.4.33 is not offered, using 8.1', ok: true, changes: true },
+      { domain: 'old.local', folder: '/Users/abdul/Sites/old', php: '8.3', database: null, status: 'skipped: folder not found', ok: false, changes: false },
+    ]; },
     add_site: async ({ args }) => { await wait(1500); sites.push({ name: args.name, domain: args.domain, php: args.php, https: args.https, folder: args.folder, running: true }); return view(get(args.name)); },
     set_php: async ({ name, version }) => { await wait(900); get(name).php = version; return view(get(name)); },
     remove_site: async ({ name }) => { sites.splice(sites.indexOf(get(name)), 1); },

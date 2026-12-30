@@ -122,6 +122,11 @@ pub fn start(
 }
 
 /// Stop a program: ask nicely, then force it if it does not leave (MySQL gets 90 seconds).
+/// The search engines run through a start script, so they are stopped as a group and given time.
+fn is_search(name: &str) -> bool {
+    matches!(name, "search" | "search7" | "opensearch" | "opensearch3")
+}
+
 pub fn stop(r: &Runner, paths: &Paths, name: &str) -> Result<()> {
     if r.dry_run {
         println!("$ (stop) {name}");
@@ -130,13 +135,13 @@ pub fn stop(r: &Runner, paths: &Paths, name: &str) -> Result<()> {
     let Some((pid, prog)) = read_pid_file(paths, name) else { return Ok(()) };
     if alive(pid) && is_ours(pid, &prog) {
         // The search engine is started through a shell script: stop the whole group so Java gets the signal.
-        let target = if name == "search" || name == "opensearch" { -pid } else { pid };
+        let target = if is_search(name) { -pid } else { pid };
         // SAFETY: plain signal to a process we started.
         unsafe { libc::kill(target, libc::SIGTERM) };
         // A database needs time to write everything to disk. Never force it early.
         let secs = match name {
             "mysql" => 90,
-            "search" | "opensearch" => 30,
+            n if is_search(n) => 30,
             _ => 8,
         };
         let deadline = Instant::now() + Duration::from_secs(secs);

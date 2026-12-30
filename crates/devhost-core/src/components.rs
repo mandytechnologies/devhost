@@ -19,10 +19,14 @@ pub enum Component {
     Mailpit,
     Mysql,
     WpCli,
-    /// Elasticsearch (the version comes from DevHost's settings).
+    /// Elasticsearch 8.
     Search,
-    /// OpenSearch, installed with Homebrew.
+    /// Elasticsearch 7.17.
+    Search7,
+    /// OpenSearch 2.19.
     OpenSearch,
+    /// OpenSearch 3.
+    OpenSearch3,
     /// PHP, by minor version such as "8.3" (both php-fpm and the php command).
     Php(String),
 }
@@ -34,7 +38,9 @@ impl Component {
             Component::Mysql => "mysql".into(),
             Component::WpCli => "wp-cli".into(),
             Component::Search => "search".into(),
+            Component::Search7 => "search7".into(),
             Component::OpenSearch => "opensearch".into(),
+            Component::OpenSearch3 => "opensearch3".into(),
             Component::Php(v) => format!("php-{v}"),
         }
     }
@@ -46,7 +52,9 @@ impl Component {
             "mysql" => Some(Component::Mysql),
             "wp-cli" => Some(Component::WpCli),
             "search" => Some(Component::Search),
+            "search7" => Some(Component::Search7),
             "opensearch" => Some(Component::OpenSearch),
+            "opensearch3" => Some(Component::OpenSearch3),
             _ => id
                 .strip_prefix("php-")
                 .filter(|v| crate::config::SUPPORTED_PHP.contains(v))
@@ -59,8 +67,10 @@ impl Component {
             Component::Mailpit => "Mail catcher (Mailpit)".into(),
             Component::Mysql => "Database (MySQL 8.4)".into(),
             Component::WpCli => "WP-CLI".into(),
-            Component::Search => "Elasticsearch".into(),
-            Component::OpenSearch => "OpenSearch".into(),
+            Component::Search => "Elasticsearch 8".into(),
+            Component::Search7 => "Elasticsearch 7".into(),
+            Component::OpenSearch => "OpenSearch 2.19".into(),
+            Component::OpenSearch3 => "OpenSearch 3".into(),
             Component::Php(v) => format!("PHP {v}"),
         }
     }
@@ -76,8 +86,8 @@ impl Component {
             Component::Mailpit => d.join("mailpit"),
             Component::Mysql => d.join("bin/mysqld"),
             Component::WpCli => d.join("wp-cli.phar"),
-            Component::Search => d.join("bin/elasticsearch"),
-            Component::OpenSearch => d.join("bin/opensearch"),
+            Component::Search | Component::Search7 => d.join("bin/elasticsearch"),
+            Component::OpenSearch | Component::OpenSearch3 => d.join("bin/opensearch"),
             Component::Php(_) => d.join("php-fpm"),
         }
     }
@@ -103,8 +113,8 @@ impl Component {
             Component::Mailpit => "15 MB",
             Component::Mysql => "about 250 MB",
             Component::WpCli => "7 MB",
-            Component::Search => "about 600 MB",
-            Component::OpenSearch => "about 300 MB",
+            Component::Search | Component::Search7 => "about 600 MB",
+            Component::OpenSearch | Component::OpenSearch3 => "about 300 MB",
             Component::Php(_) => "30 MB",
         }
     }
@@ -123,15 +133,9 @@ pub fn mailpit_bin(paths: &Paths) -> PathBuf {
 pub fn mysql_bin(paths: &Paths, name: &str) -> PathBuf {
     Component::Mysql.dir(paths).join("bin").join(name)
 }
-pub fn search_bin(paths: &Paths, name: &str) -> PathBuf {
-    Component::Search.dir(paths).join("bin").join(name)
-}
 /// The Java folder inside the OpenSearch component (macOS Java keeps its files in Contents/Home).
 pub fn opensearch_java_home(component_dir: &Path) -> PathBuf {
     component_dir.join("jdk/Contents/Home")
-}
-pub fn opensearch_bin(paths: &Paths, name: &str) -> PathBuf {
-    Component::OpenSearch.dir(paths).join("bin").join(name)
 }
 pub fn wpcli_phar(paths: &Paths) -> PathBuf {
     Component::WpCli.main_binary(paths)
@@ -284,13 +288,16 @@ pub fn mysql_candidates(p: Platform) -> Vec<String> {
 /// Download links to try for OpenSearch 2.19 (the line Magento 2.4.8 supports), newest first.
 /// OpenSearch has no Mac build. DevHost uses the "min" Linux download, which holds only Java code
 /// and no plugins that need Linux, and runs it with a Mac Java (see `java_for_opensearch_url`).
-pub fn opensearch_candidates(p: Platform) -> Vec<String> {
+pub fn opensearch_candidates(p: Platform, major: &str) -> Vec<String> {
     let arch = if p.arm { "arm64" } else { "x64" };
-    (0..=15)
-        .rev()
-        .map(|patch| {
-            format!("https://artifacts.opensearch.org/releases/core/opensearch/2.19.{patch}/opensearch-min-2.19.{patch}-linux-{arch}.tar.gz")
-        })
+    let versions: Vec<String> = if major == "3" {
+        (0..=8u32).rev().flat_map(|minor| (0..=2u32).rev().map(move |patch| format!("3.{minor}.{patch}"))).collect()
+    } else {
+        (0..=15u32).rev().map(|patch| format!("2.19.{patch}")).collect()
+    };
+    versions
+        .into_iter()
+        .map(|v| format!("https://artifacts.opensearch.org/releases/core/opensearch/{v}/opensearch-min-{v}-linux-{arch}.tar.gz"))
         .collect()
 }
 
@@ -493,14 +500,15 @@ pub fn install(paths: &Paths, r: &Runner, c: &Component) -> Result<()> {
             }
             found.split('-').nth(1).unwrap_or("").to_string()
         }
-        Component::OpenSearch => {
+        Component::OpenSearch | Component::OpenSearch3 => {
+            let os_major = if matches!(c, Component::OpenSearch3) { "3".to_string() } else { "2".to_string() };
             let archive = dl.join("opensearch.tar.gz");
             let mut chosen: Option<String> = None;
             if r.dry_run {
-                chosen = Some(opensearch_candidates(p).remove(0));
+                chosen = Some(opensearch_candidates(p, &os_major).remove(0));
             } else {
-                println!("Looking for the newest OpenSearch 2.19 download...");
-                for url in opensearch_candidates(p) {
+                println!("Looking for the newest OpenSearch {} download...", if os_major == "3" { "3" } else { "2.19" });
+                for url in opensearch_candidates(p, &os_major) {
                     if curl_ok(&url, true) {
                         chosen = Some(url);
                         break;
@@ -532,8 +540,8 @@ pub fn install(paths: &Paths, r: &Runner, c: &Component) -> Result<()> {
             let name = url.rsplit('/').next().unwrap_or("2.19").trim_end_matches(".tar.gz").trim_start_matches("opensearch-min-");
             name.split("-linux").next().unwrap_or(name).to_string()
         }
-        Component::Search => {
-            let major = crate::settings::Settings::load(paths).search_version;
+        Component::Search | Component::Search7 => {
+            let major = if matches!(c, Component::Search7) { "7".to_string() } else { "8".to_string() };
             {
             let archive = dl.join("elasticsearch.tar.gz");
             let mut chosen: Option<String> = None;
@@ -660,9 +668,10 @@ mod tests {
 
     #[test]
     fn opensearch_links_follow_chip() {
-        let a = opensearch_candidates(MAC_X64);
+        let a = opensearch_candidates(MAC_X64, "2");
         assert!(a[0].ends_with("opensearch-min-2.19.15-linux-x64.tar.gz"));
-        assert!(opensearch_candidates(MAC_ARM)[0].ends_with("linux-arm64.tar.gz"));
+        assert!(opensearch_candidates(MAC_X64, "3")[0].contains("/3.8.2/"));
+        assert!(opensearch_candidates(MAC_ARM, "2")[0].ends_with("linux-arm64.tar.gz"));
         assert!(java_for_opensearch_url(MAC_X64).contains("/mac/x64/jdk/"));
         assert!(java_for_opensearch_url(MAC_ARM).contains("/mac/aarch64/jdk/"));
     }

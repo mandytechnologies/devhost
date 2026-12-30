@@ -285,10 +285,10 @@ async fn set_search_enabled(engine: String, on: bool) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn set_search_options(engine: String, version: String, port: u16, heap_mb: u32) -> Result<(), String> {
+async fn set_search_options(engine: String, port: u16, heap_mb: u32) -> Result<(), String> {
     blocking(move || {
         let _g = lock();
-        engine::set_search_options(&Paths::discover()?, &runner(), &engine, &version, port, heap_mb)
+        engine::set_search_options(&Paths::discover()?, &runner(), &engine, port, heap_mb)
     })
     .await
 }

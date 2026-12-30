@@ -47,6 +47,8 @@ const NAV = [['sites', 'Sites'], ['services', 'Services'], ['databases', 'Databa
 // ---------- helpers ----------
 
 function toast(msg, isErr = false, ttl = 0) {
+  // A new message replaces the old one, so an old error never stays on screen.
+  $('#toast-root').querySelectorAll('.toast').forEach((t) => t.remove());
   const el = document.createElement('div');
   el.className = 'toast' + (isErr ? ' err' : '');
   el.innerHTML = `<div>${esc(msg)}</div><button aria-label="Dismiss">×</button>`;
@@ -319,7 +321,7 @@ function update() {
     if (rows) { rows.innerHTML = rowsHtml(); $('#sub').textContent = subText(); $('#bar').innerHTML = barHtml(); $('#svcbtn').innerHTML = svcBtnHtml(); }
     else render();
   } else if (S.page === 'services' || S.page === 'databases' || S.page === 'mail' || S.page === 'search') {
-    const sig = JSON.stringify([S.page, S.services, S.sites, S.components, S.checks, S.busy, S.engBusy, S.dl, S.search, S.sdraft, S.dbs, S.dbSel, S.cfg && [S.cfg.http_port, S.cfg.https_port, S.cfg.mysql_port]]);
+    const sig = JSON.stringify([S.page, S.services, S.sites, S.components, S.checks, S.busy, S.engBusy, S.dl, S.search, S.dbs, S.dbSel, S.cfg && [S.cfg.http_port, S.cfg.https_port, S.cfg.mysql_port]]);
     if (sig !== S.sig) { render(); S.sig = sig; }
   }
   syncPanel();
@@ -354,23 +356,31 @@ function rowHtml(s) {
     <div>${searchChip(s)}</div></div>`;
 }
 
-const ENGINES = { elasticsearch: 'Elasticsearch', opensearch: 'OpenSearch' };
+// Each version is its own engine. A site picks the one it needs.
+const ENGINES = { elasticsearch: 'Elasticsearch 8', elasticsearch7: 'Elasticsearch 7', opensearch: 'OpenSearch 2.19', opensearch3: 'OpenSearch 3' };
+const ENGINE_PORTS = { elasticsearch: 9200, elasticsearch7: 9202, opensearch: 9201, opensearch3: 9203 };
+const engineOf = (id) => (ENGINES[id] ? id : 'elasticsearch');
 const engineInfo = (id) => ((S.search && S.search.engines) || []).find((e) => e.id === id);
 
-// Elasticsearch | OpenSearch choice for one site.
+// Engine and version menu for one site.
 function engineSeg(name, cur, disabled) {
-  return `<div class="seg" role="radiogroup" aria-label="Search engine for ${esc(name)}">${Object.keys(ENGINES).map((id) => `<button class="${cur === id ? 'on' : ''}" role="radio" aria-checked="${cur === id}" data-siteengine="${esc(name)}|${id}" ${disabled ? 'disabled' : ''}>${ENGINES[id]}</button>`).join('')}</div>`;
+  const opts = Object.keys(ENGINES).map((id) => {
+    const e = engineInfo(id);
+    const tag = e && !e.installed ? ' · needs download' : '';
+    return `<option value="${id}" ${cur === id ? 'selected' : ''}>${ENGINES[id]}${tag}</option>`;
+  }).join('');
+  return `<select class="engsel" aria-label="Search engine for ${esc(name)}" data-siteenginesel="${esc(name)}" ${disabled ? 'disabled' : ''}>${opts}</select>`;
 }
 
 // The engine choice and address in a site's panel.
 function siteEngineInfo(s, busy) {
-  const cur = s.search_engine === 'opensearch' ? 'opensearch' : 'elasticsearch';
+  const cur = engineOf(s.search_engine);
   if (!S.search && !S.searchAsk) {
     S.searchAsk = true;
     invoke('search_view').then((v) => { S.search = v; update(); }).catch(() => {});
   }
   const e = engineInfo(cur);
-  const port = e ? e.port : cur === 'opensearch' ? 9201 : 9200;
+  const port = e ? e.port : ENGINE_PORTS[cur];
   const off = e && !e.enabled ? `<p style="color:var(--soft);margin:0 0 6px">${ENGINES[cur]} is switched off. It starts when you pick it.</p>` : '';
   return `<div style="margin:0 0 8px">${engineSeg(s.name, cur, busy)}</div>${off}<p style="color:var(--soft);line-height:1.45;margin:0 0 6px">Host <b class="mono">http://127.0.0.1:${port}</b> · index prefix <b class="mono">${esc(String(s.name).replace(/-/g, '_'))}_</b><br>PHP sees them as <span class="mono">DEVHOST_SEARCH_HOST</span> and <span class="mono">DEVHOST_SEARCH_PREFIX</span>.</p>`;
 }
@@ -379,9 +389,9 @@ function siteEngineInfo(s, busy) {
 function searchChip(s) {
   if (!s.search) return '<span class="chip off">Off</span>';
   const v = S.services || {};
-  const os = s.search_engine === 'opensearch';
-  const name = os ? 'OpenSearch' : 'Elasticsearch';
-  return (os ? v.opensearch : v.search) ? `<span class="chip ok" title="${name}">On</span>` : `<span class="chip warn" title="Search is on for this site, but ${name} is not running">Engine off</span>`;
+  const id = engineOf(s.search_engine);
+  const name = ENGINES[id];
+  return (v.engines && v.engines[id]) ? `<span class="chip ok" title="${name}">On</span>` : `<span class="chip warn" title="Search is on for this site, but ${name} is not running">Engine off</span>`;
 }
 
 function pendingRow(p) {
@@ -671,22 +681,21 @@ async function loadSearch() {
 }
 
 function engineCard(e) {
-  const es = e.id === 'elasticsearch';
   const ok = e.enabled && e.running;
   const eb = (S.engBusy || {})[e.id];
   const state = eb ? (eb === 'on' ? 'is starting…' : 'is stopping…') : !e.enabled ? 'is switched off' : e.running ? 'is running' : 'is stopped';
-  const ver = es
-    ? `<div class="portrow" style="grid-template-columns:76px minmax(0,1fr)"><label for="s-ver">Version</label><select id="s-ver"><option value="8" ${(S.sdraft || e.major) === '8' ? 'selected' : ''}>Elasticsearch 8 (newest)</option><option value="7" ${(S.sdraft || e.major) === '7' ? 'selected' : ''}>Elasticsearch 7.17 (older Magento and plugins)</option></select></div>`
-    : `<div class="portrow" style="grid-template-columns:76px minmax(0,1fr)"><span style="font-weight:600">Version</span><span class="s">Version 2.19 (for Magento 2.4.8 and newer)</span></div>`;
-  const note = es
-    ? 'Changing the version downloads the other one. Old data is kept aside, not deleted.'
-    : e.enabled ? '' : 'The first time you turn it on, DevHost downloads it (about 300 MB, one time) with its own Java. Nothing else needs installing.';
+  const size = e.id.startsWith('elastic') ? '600 MB' : '300 MB';
+  const note = {
+    elasticsearch: 'The newest Elasticsearch.',
+    elasticsearch7: 'For older Magento and plugins that need Elasticsearch 7.',
+    opensearch: 'The version Magento 2.4.8 is tested with.',
+    opensearch3: 'The newest OpenSearch. Magento 2.4.8 is tested with 2.19.',
+  }[e.id] + (e.installed ? '' : ` The first time you use it, DevHost downloads it (about ${size}, one time).`);
   return `<div class="card engine">
     <div class="line" style="padding:0;background:none;border:0">${eb ? '<span class="spin" style="margin:0 4px"></span>' : `<span class="tick ${ok ? 'ok' : 'bad'}">${ok ? '✓' : '–'}</span>`}
-      <div class="grow"><div class="t">${e.name} ${state}</div><div class="s mono">${esc(e.url)}${e.version ? ' · ' + esc(cleanVer(e.version)) : es ? '' : ' · not downloaded yet'}</div></div>
+      <div class="grow"><div class="t">${e.name} ${state}</div><div class="s mono">${esc(e.url)}${e.installed ? (e.version ? ' · ' + esc(cleanVer(e.version)) : '') : ' · not downloaded yet'}</div></div>
       <button class="switch ${(eb ? eb === 'on' : e.enabled) ? 'on' : ''}" ${eb ? 'disabled' : ''} role="switch" aria-checked="${eb ? eb === 'on' : e.enabled}" aria-label="Turn ${e.name} ${e.enabled ? 'off' : 'on'}" data-searchtoggle="${e.id}:${e.enabled ? 'off' : 'on'}"></button></div>
-    ${ver}
-    <div class="portrow" style="grid-template-columns:76px 110px 1fr"><label for="s-port-${e.id}">Port</label><input class="field mono" id="s-port-${e.id}" inputmode="numeric" value="${e.port}"><span class="s">Default ${es ? 9200 : 9201}</span></div>
+    <div class="portrow" style="grid-template-columns:76px 110px 1fr"><label for="s-port-${e.id}">Port</label><input class="field mono" id="s-port-${e.id}" inputmode="numeric" value="${e.port}"><span class="s">Default ${ENGINE_PORTS[e.id]}</span></div>
     <div class="portrow" style="grid-template-columns:76px 110px 1fr"><label for="s-heap-${e.id}">Memory</label><input class="field mono" id="s-heap-${e.id}" inputmode="numeric" value="${e.heap_mb}"><span class="s">MB. 512 is enough</span></div>
     ${note ? `<p class="s" style="margin:8px 0 0;color:var(--soft)">${note}</p>` : ''}
     <div class="stack" style="margin-top:10px"><button class="btn sm" data-searchsave="${e.id}">Save settings</button></div>
@@ -695,23 +704,21 @@ function engineCard(e) {
 
 function pageSearch() {
   const v = S.search;
-  const sub = 'Elasticsearch and OpenSearch for WooCommerce, ElasticPress and Magento';
+  const sub = 'Elasticsearch and OpenSearch, in the version each site needs';
   if (!v || !v.engines) return headHtml('Search', sub) + '<div class="scroll"><div class="body"><div class="card"><p>Loading…</p></div></div></div>';
   const anyOn = v.engines.some((e) => e.enabled);
   const sites = v.sites.length
-    ? v.sites.map((s) => `<div class="line"><div class="grow"><div class="t">${esc(s.name)}</div><div class="s mono">${esc(s.domain)} · prefix ${esc(s.prefix)}</div></div>${engineSeg(s.name, s.engine === 'opensearch' ? 'opensearch' : 'elasticsearch', !s.on)}<button class="switch ${s.on ? 'on' : ''}" role="switch" aria-checked="${s.on}" aria-label="Search for ${esc(s.name)}" data-sitesearch="${esc(s.name)}"></button></div>`).join('')
+    ? v.sites.map((s) => `<div class="line"><div class="grow"><div class="t">${esc(s.name)}</div><div class="s mono">${esc(s.domain)} · prefix ${esc(s.prefix)}</div></div>${engineSeg(s.name, engineOf(s.engine), !s.on)}<button class="switch ${s.on ? 'on' : ''}" role="switch" aria-checked="${s.on}" aria-label="Search for ${esc(s.name)}" data-sitesearch="${esc(s.name)}"></button></div>`).join('')
     : '<div class="card"><p>No sites yet. Add a site first.</p></div>';
-  const es = v.engines.find((e) => e.id === 'elasticsearch') || {};
-  const os = v.engines.find((e) => e.id === 'opensearch') || {};
   return `<div class="head" data-tauri-drag-region><div data-tauri-drag-region><h1>Search</h1><div class="sub">${sub}</div></div></div>
     <div class="scroll"><div class="body">
       ${S.dl || S.busy.search ? `<div class="card" role="status"><div class="t" style="font-weight:600">${esc(S.dl || S.busy.search)}</div><div class="bar${S.dlPct == null ? ' ind' : ''}" aria-hidden="true"><span style="${S.dlPct == null ? '' : `width:${S.dlPct}%`}"></span></div></div>` : ''}
       <div class="sec">Engines</div>
-      ${anyOn ? '' : '<div class="card"><h3>Search is off</h3><p>Turn on Elasticsearch (a download of about 600 MB, one time) or OpenSearch (about 300 MB, one time). Both can run together. They use different ports and their own memory.</p></div>'}
+      ${anyOn ? '' : '<div class="card"><h3>Search is off</h3><p>Pick a version for a site below, or turn one on here. A version is downloaded the first time (Elasticsearch about 600 MB, OpenSearch about 300 MB). Versions run side by side on their own ports.</p></div>'}
       <div class="engines">${v.engines.map(engineCard).join('')}</div>
       <div class="sec">Sites</div>${sites}
-      <p class="s" style="color:var(--soft);margin:6px 0 0">Pick the engine each site uses. If you pick one that is switched off, DevHost turns it on for you.</p>
-      <div class="card"><h3>Using it</h3><p>Security is off, so no password. Plugins that need a host use <b class="mono">${esc(es.url || '')}</b> (Elasticsearch) or <b class="mono">${esc(os.url || '')}</b> (OpenSearch). Sites you switch on above also get <span class="mono">DEVHOST_SEARCH_HOST</span> and <span class="mono">DEVHOST_SEARCH_PREFIX</span> in PHP, pointing at the engine you picked for the site.</p>
+      <p class="s" style="color:var(--soft);margin:6px 0 0">Pick the engine and version each site uses. If you pick one that is switched off, DevHost turns it on for you.</p>
+      <div class="card"><h3>Using it</h3><p>Security is off, so no password. Each version has its own address (shown on its card). Sites you switch on above also get <span class="mono">DEVHOST_SEARCH_HOST</span> and <span class="mono">DEVHOST_SEARCH_PREFIX</span> in PHP, pointing at the engine you picked for the site.</p>
       <p><b>ElasticPress:</b> in wp-config.php add <span class="mono">define('EP_HOST', getenv('DEVHOST_SEARCH_HOST'));</span> and <span class="mono">define('EP_INDEX_PREFIX', getenv('DEVHOST_SEARCH_PREFIX'));</span><br><b>Magento:</b> in Stores › Configuration › Catalog › Catalog › Catalog Search, pick Elasticsearch 7, Elasticsearch 8 or OpenSearch to match the site's engine, host <span class="mono">127.0.0.1</span>, the port shown for that engine, no authentication, and use the site's prefix as the index prefix.</p></div>
     </div></div>`;
 }
@@ -931,18 +938,11 @@ function onDocClick(e) {
   const sv = get('data-searchsave');
   if (sv) {
     const num = (sel) => parseInt($(sel).value, 10) || 0;
-    const major = sv === 'elasticsearch' ? $('#s-ver').value : 'latest';
     const port = num(`#s-port-${sv}`), heapMb = num(`#s-heap-${sv}`);
     // Keep what was picked on screen while it saves, so the menu does not jump back.
     const cur = engineInfo(sv);
-    if (cur) { if (sv === 'elasticsearch') cur.major = major; if (port) cur.port = port; if (heapMb) cur.heap_mb = heapMb; }
-    return act('search', `Saving ${ENGINES[sv]} settings…`, () => invoke('set_search_options', { engine: sv, version: major, port, heapMb }), `${ENGINES[sv]} settings saved`).then(() => { S.sdraft = null; return loadSearch(); });
-  }
-  const se = get('data-siteengine');
-  if (se) {
-    const [name, id] = se.split('|');
-    if (siteBusy(name)) return;
-    return act(name, `Switching ${name} to ${ENGINES[id]}…`, () => invoke('set_site_engine', { name, engine: id }), `${name} now uses ${ENGINES[id]}`).then(loadSearch);
+    if (cur) { if (port) cur.port = port; if (heapMb) cur.heap_mb = heapMb; }
+    return act('search', `Saving ${ENGINES[sv]} settings…`, () => invoke('set_search_options', { engine: sv, port, heapMb }), `${ENGINES[sv]} settings saved`).then(() => { return loadSearch(); });
   }
   const mt = get('data-mailtoggle');
   if (mt) return act('*', mt === 'on' ? 'Turning mail on…' : 'Turning mail off…', () => invoke('set_mail', { on: mt === 'on' }), mt === 'on' ? 'Mail catcher is on' : 'Mail catcher is off');
@@ -984,7 +984,12 @@ document.addEventListener('click', (e) => {
 });
 
 document.addEventListener('change', (e) => {
-  if (e.target && e.target.id === 's-ver') S.sdraft = e.target.value;
+  const sel = e.target && e.target.closest && e.target.closest('[data-siteenginesel]');
+  if (sel) {
+    const name = sel.getAttribute('data-siteenginesel'), id = sel.value;
+    if (siteBusy(name)) return;
+    act(name, `Switching ${name} to ${ENGINES[id]}…`, () => invoke('set_site_engine', { name, engine: id }), `${name} now uses ${ENGINES[id]}`).then(loadSearch);
+  }
 });
 document.addEventListener('input', (e) => {
   if (e.target.id === 'modq') { S.apache.q = e.target.value; $('#modrows').innerHTML = apacheRows(); }

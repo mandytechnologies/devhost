@@ -204,3 +204,7 @@ label.line input[type=checkbox]{width:16px;height:16px;accent-color:var(--accent
 .bar.ind span{width:35%;animation:barslide 1.2s ease-in-out infinite alternate}
 @keyframes barslide{from{margin-left:0}to{margin-left:65%}}
 @media (prefers-reduced-motion:reduce){.bar.ind span{animation:none;width:100%;opacity:.5}}
+
+.engsel{height:32px;border:1px solid #CFCCC4;border-radius:8px;background:#fff;padding:0 8px;max-width:210px;flex:none;margin-right:4px}
+.engsel:disabled{opacity:.55}
+[data-theme="dark"] .engsel{background:#2A2926;border-color:#4A4843;color:var(--ink)}

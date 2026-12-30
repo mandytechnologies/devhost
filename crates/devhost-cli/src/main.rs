@@ -123,7 +123,7 @@ enum Cmd {
         #[arg(value_parser = ["on", "off", "status"])]
         state: String,
     },
-    /// Search engines (Elasticsearch and OpenSearch) for WooCommerce, ElasticPress and Magento
+    /// Search engines (Elasticsearch 8 and 7, OpenSearch 2.19 and 3) for WooCommerce, ElasticPress and Magento
     Search {
         #[command(subcommand)]
         action: SearchCmd,
@@ -156,21 +156,18 @@ enum SearchCmd {
     Status,
     /// Switch an engine on (installs it the first time). Default: elasticsearch
     On {
-        #[arg(default_value = "elasticsearch", value_parser = ["elasticsearch", "opensearch"])]
+        #[arg(default_value = "elasticsearch", value_parser = ["elasticsearch", "elasticsearch7", "opensearch", "opensearch3"])]
         engine: String,
     },
     /// Switch an engine off and stop it
     Off {
-        #[arg(default_value = "elasticsearch", value_parser = ["elasticsearch", "opensearch"])]
+        #[arg(default_value = "elasticsearch", value_parser = ["elasticsearch", "elasticsearch7", "opensearch", "opensearch3"])]
         engine: String,
     },
-    /// Change an engine's version, port or memory
+    /// Change an engine's port or memory
     Set {
-        #[arg(long, default_value = "elasticsearch", value_parser = ["elasticsearch", "opensearch"])]
+        #[arg(long, default_value = "elasticsearch", value_parser = ["elasticsearch", "elasticsearch7", "opensearch", "opensearch3"])]
         engine: String,
-        /// Elasticsearch only: 8 or 7
-        #[arg(long)]
-        version: Option<String>,
         #[arg(long)]
         port: Option<u16>,
         /// Memory in megabytes
@@ -186,7 +183,7 @@ enum SearchCmd {
     /// Choose which engine one site uses
     Engine {
         name: String,
-        #[arg(value_parser = ["elasticsearch", "opensearch"])]
+        #[arg(value_parser = ["elasticsearch", "elasticsearch7", "opensearch", "opensearch3"])]
         engine: String,
     },
     /// Delete all of one site's indexes (only those starting with the site's prefix)
@@ -510,11 +507,9 @@ fn run() -> Result<()> {
                 SearchCmd::Status => {
                     let v = engine::search_view(&paths);
                     for e in &v.engines {
-                        let ver = if e.id == "elasticsearch" { format!(" {}", e.major) } else { String::new() };
                         println!(
-                            "{}{}: {} ({})   {}   Memory: {} MB",
+                            "{}: {} ({})   {}   Memory: {} MB",
                             e.name,
-                            ver,
                             if e.enabled { "on" } else { "off" },
                             if e.running { "running" } else { "not running" },
                             e.url,
@@ -535,7 +530,7 @@ fn run() -> Result<()> {
                     engine::set_search_enabled(&paths, &runner, &eng, false)?;
                     println!("✓ {eng} is off");
                 }
-                SearchCmd::Set { engine: eng, version, port, memory } => {
+                SearchCmd::Set { engine: eng, port, memory } => {
                     let v = engine::search_view(&paths);
                     let cur = v.engines.iter().find(|e| e.id == eng).cloned();
                     let Some(cur) = cur else { anyhow::bail!("unknown engine") };
@@ -543,7 +538,6 @@ fn run() -> Result<()> {
                         &paths,
                         &runner,
                         &eng,
-                        version.as_deref().unwrap_or(&cur.major),
                         port.unwrap_or(cur.port),
                         memory.unwrap_or(cur.heap_mb),
                     )?;

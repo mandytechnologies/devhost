@@ -33,6 +33,8 @@ pub struct Services {
     pub opensearch_enabled: bool,
     /// Every program DevHost needs has been downloaded.
     pub ready: bool,
+    /// Each search engine (elasticsearch, elasticsearch7, opensearch, opensearch3): is it running?
+    pub engines: std::collections::BTreeMap<String, bool>,
 }
 
 /// What the menu bar icon shows.
@@ -90,11 +92,12 @@ pub fn services(paths: &Paths) -> Services {
         db: proc::is_running(paths, "mysql"),
         mail: proc::is_running(paths, "mailpit"),
         mail_enabled: engine::mail_enabled(paths),
-        search: proc::is_running(paths, "search"),
+        search: proc::is_running(paths, "search") || proc::is_running(paths, "search7"),
         search_enabled: engine::search_enabled(paths),
-        opensearch: proc::is_running(paths, "opensearch"),
+        opensearch: proc::is_running(paths, "opensearch") || proc::is_running(paths, "opensearch3"),
         opensearch_enabled: engine::opensearch_enabled(paths),
         ready: engine::is_ready(paths),
+        engines: engine::running_engines(paths),
     }
 }
 

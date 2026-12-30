@@ -12,6 +12,8 @@ pub const DEFAULT_MYSQL_PORT: u16 = 3306;
 pub const DEFAULT_DB_PASSWORD: &str = "root";
 pub const DEFAULT_SEARCH_PORT: u16 = 9200;
 pub const DEFAULT_OPENSEARCH_PORT: u16 = 9201;
+pub const DEFAULT_SEARCH7_PORT: u16 = 9202;
+pub const DEFAULT_OPENSEARCH3_PORT: u16 = 9203;
 
 fn http() -> u16 { DEFAULT_HTTP_PORT }
 fn https() -> u16 { DEFAULT_HTTPS_PORT }
@@ -20,6 +22,8 @@ fn password() -> String { DEFAULT_DB_PASSWORD.to_string() }
 fn yes() -> bool { true }
 fn search_port() -> u16 { DEFAULT_SEARCH_PORT }
 fn search_version() -> String { "8".to_string() }
+fn search7_port() -> u16 { DEFAULT_SEARCH7_PORT }
+fn opensearch3_port() -> u16 { DEFAULT_OPENSEARCH3_PORT }
 fn search_heap() -> u32 { 512 }
 fn opensearch_port() -> u16 { DEFAULT_OPENSEARCH_PORT }
 
@@ -60,6 +64,20 @@ pub struct Settings {
     pub opensearch_port: u16,
     #[serde(default = "search_heap")]
     pub opensearch_heap_mb: u32,
+    /// Elasticsearch 7.17 (for older Magento and plugins). Each version is its own engine with its own port and data.
+    #[serde(default)]
+    pub search7_enabled: bool,
+    #[serde(default = "search7_port")]
+    pub search7_port: u16,
+    #[serde(default = "search_heap")]
+    pub search7_heap_mb: u32,
+    /// OpenSearch 3 (newest). "opensearch_*" above is OpenSearch 2.19, the one Magento 2.4.8 is tested with.
+    #[serde(default)]
+    pub opensearch3_enabled: bool,
+    #[serde(default = "opensearch3_port")]
+    pub opensearch3_port: u16,
+    #[serde(default = "search_heap")]
+    pub opensearch3_heap_mb: u32,
 }
 
 impl Default for Settings {
@@ -79,6 +97,12 @@ impl Default for Settings {
             opensearch_enabled: false,
             opensearch_port: opensearch_port(),
             opensearch_heap_mb: search_heap(),
+            search7_enabled: false,
+            search7_port: search7_port(),
+            search7_heap_mb: search_heap(),
+            opensearch3_enabled: false,
+            opensearch3_port: opensearch3_port(),
+            opensearch3_heap_mb: search_heap(),
         }
     }
 }
@@ -97,6 +121,14 @@ impl Settings {
             st.opensearch_heap_mb = st.search_heap_mb;
             st.search_enabled = false;
             st.search_port = DEFAULT_SEARCH_PORT;
+            st.search_version = search_version();
+        }
+        // An earlier build chose the Elasticsearch version for everyone ("7"). It is now its own engine.
+        if st.search_version == "7" {
+            st.search7_enabled = st.search_enabled;
+            st.search7_port = if st.search_port == DEFAULT_SEARCH_PORT { DEFAULT_SEARCH7_PORT } else { st.search_port };
+            st.search7_heap_mb = st.search_heap_mb;
+            st.search_enabled = false;
             st.search_version = search_version();
         }
         st

@@ -145,11 +145,8 @@ pub fn site_block(paths: &Paths, cfg: &SiteConfig, project_root: &Path, http_por
         socket = paths.php_socket(&cfg.php).display(),
     );
     let st = crate::settings::Settings::load(paths);
-    let (engine_on, engine_port) = if cfg.search_engine == "opensearch" {
-        (st.opensearch_enabled, st.opensearch_port)
-    } else {
-        (st.search_enabled, st.search_port)
-    };
+    let eng = crate::engine::Eng::parse(&cfg.search_engine).unwrap_or(crate::engine::Eng::Es);
+    let (engine_on, engine_port) = (eng.enabled(&st), eng.port(&st));
     let body = if cfg.search && engine_on {
         format!("{body}{}", search_env(engine_port, cfg))
     } else {
@@ -331,6 +328,28 @@ mod tests {
         assert!(on.contains("SetEnv DEVHOST_SEARCH_HOST http://127.0.0.1:9201"));
         cfg.search_engine = "elasticsearch".into();
         assert!(site_block(&paths, &cfg, Path::new("/x"), 80, 443).contains("http://127.0.0.1:9200"));
+        // each version is its own engine, so a site can pick Elasticsearch 7 or OpenSearch 3
+        cfg.search_engine = "elasticsearch7".into();
+        st.search7_enabled = true;
+        st.save(&paths).unwrap();
+        assert!(site_block(&paths, &cfg, Path::new("/x"), 80, 443).contains("http://127.0.0.1:9202"));
+        cfg.search_engine = "opensearch3".into();
+        st.opensearch3_enabled = true;
+        st.save(&paths).unwrap();
+        assert!(site_block(&paths, &cfg, Path::new("/x"), 80, 443).contains("http://127.0.0.1:9203"));
+    }
+
+    #[test]
+    fn an_older_elasticsearch_7_choice_moves_to_its_own_engine() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path().to_path_buf());
+        let mut st = crate::settings::Settings::default();
+        st.search_version = "7".into();
+        st.search_enabled = true;
+        st.save(&paths).unwrap();
+        let got = crate::settings::Settings::load(&paths);
+        assert!(got.search7_enabled && !got.search_enabled);
+        assert_eq!((got.search7_port, got.search_version.as_str()), (9202, "8"));
     }
 
     #[test]

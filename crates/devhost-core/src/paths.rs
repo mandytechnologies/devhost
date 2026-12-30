@@ -203,6 +203,12 @@ impl Paths {
     pub fn search_conf(&self) -> PathBuf {
         self.search_dir().join("config")
     }
+    pub fn search7_dir(&self) -> PathBuf {
+        self.home.join("search7")
+    }
+    pub fn opensearch3_dir(&self) -> PathBuf {
+        self.home.join("opensearch3")
+    }
 
     pub fn mailpit_db(&self) -> PathBuf {
         self.home.join("data/mailpit.db")

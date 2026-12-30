@@ -160,7 +160,7 @@ enum SearchCmd {
     Off,
     /// Change version, port or memory
     Set {
-        /// Elasticsearch major version: 8 or 7
+        /// Search engine: 8 or 7 (Elasticsearch), or opensearch (installed with Homebrew)
         #[arg(long)]
         version: Option<String>,
         #[arg(long)]
@@ -496,7 +496,7 @@ fn run() -> Result<()> {
                 SearchCmd::Status => {
                     let v = engine::search_view(&paths);
                     println!("Search engine: {} ({})", if v.enabled { "on" } else { "off" }, if v.running { "running" } else { "not running" });
-                    println!("Address: {}   Elasticsearch {}   Memory: {} MB", v.url, v.major, v.heap_mb);
+                    println!("Address: {}   {}   Memory: {} MB", v.url, if v.major == "opensearch" { "OpenSearch".to_string() } else { format!("Elasticsearch {}", v.major) }, v.heap_mb);
                     for s in &v.sites {
                         println!("  {:<24} {:<4} index prefix {}", s.name, if s.on { "on" } else { "off" }, s.prefix);
                     }

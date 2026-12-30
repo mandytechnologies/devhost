@@ -656,11 +656,11 @@ function pageSearch() {
     <div class="tools"><button class="btn ${v.enabled ? 'ghost' : ''}" data-searchtoggle="${v.enabled ? 'off' : 'on'}">${v.enabled ? 'Turn off' : 'Turn on'}</button></div></div>
     <div class="scroll"><div class="body">
       <div class="line"><span class="tick ${v.enabled && v.running ? 'ok' : 'bad'}">${v.enabled && v.running ? '✓' : '–'}</span>
-        <div class="grow"><div class="t">Elasticsearch ${state}</div><div class="s mono">${esc(v.url)}${v.version ? ' · ' + esc(cleanVer(v.version)) : ''}</div></div></div>
+        <div class="grow"><div class="t">${v.major === 'opensearch' ? 'OpenSearch' : 'Elasticsearch'} ${state}</div><div class="s mono">${esc(v.url)}${v.version ? ' · ' + esc(cleanVer(v.version)) : ''}</div></div></div>
       ${v.enabled ? '' : `<div class="card"><h3>Search is off</h3><p>Turning it on downloads Elasticsearch (about 600 MB, one time) and starts it with your other services. The first start takes up to a minute. It uses ${v.heap_mb} MB of memory or more while it runs.</p></div>`}
       <div class="sec">Sites</div>${sites}
       <div class="sec">Settings</div>
-      <div class="portrow"><label for="s-major">Version</label><select id="s-major"><option value="8" ${v.major === '8' ? 'selected' : ''}>Elasticsearch 8 (newest)</option><option value="7" ${v.major === '7' ? 'selected' : ''}>Elasticsearch 7.17 (older Magento and plugins)</option></select><span class="s">Changing it downloads the other version. Old data is kept aside, not deleted.</span></div>
+      <div class="portrow"><label for="s-major">Engine</label><select id="s-major"><option value="8" ${v.major === '8' ? 'selected' : ''}>Elasticsearch 8 (newest)</option><option value="7" ${v.major === '7' ? 'selected' : ''}>Elasticsearch 7.17 (older Magento and plugins)</option><option value="opensearch" ${v.major === 'opensearch' ? 'selected' : ''}>OpenSearch (installed with Homebrew)</option></select><span class="s">Changing it downloads or installs the other one. Old data is kept aside, not deleted.</span></div>
       <div class="portrow"><label for="s-port">Port</label><input class="field mono" id="s-port" inputmode="numeric" value="${v.port}"><span class="s">Default 9200</span></div>
       <div class="portrow"><label for="s-heap">Memory (MB)</label><input class="field mono" id="s-heap" inputmode="numeric" value="${v.heap_mb}"><span class="s">512 is enough for local sites</span></div>
       <div class="stack" style="margin:10px 0"><button class="btn sm" data-searchsave>Save settings</button></div>

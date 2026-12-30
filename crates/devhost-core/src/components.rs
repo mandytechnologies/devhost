@@ -55,7 +55,7 @@ impl Component {
             Component::Mailpit => "Mail catcher (Mailpit)".into(),
             Component::Mysql => "Database (MySQL 8.4)".into(),
             Component::WpCli => "WP-CLI".into(),
-            Component::Search => "Search engine (Elasticsearch)".into(),
+            Component::Search => "Search engine".into(),
             Component::Php(v) => format!("PHP {v}"),
         }
     }
@@ -266,6 +266,40 @@ pub fn search_candidates(p: Platform, major: &str) -> Vec<String> {
         .collect()
 }
 
+/// OpenSearch has no official Mac download, so DevHost installs it with Homebrew and puts
+/// two small launcher scripts in its own folder. The rest of DevHost then treats it like the
+/// other search engine. Returns the installed version.
+fn install_opensearch(r: &Runner, staging: &Path) -> Result<String> {
+    if !r.has("brew", "--version") {
+        bail!("OpenSearch is installed with Homebrew, and Homebrew was not found. Install it from https://brew.sh, or choose Elasticsearch");
+    }
+    println!("Installing OpenSearch with Homebrew (this can take a few minutes)...");
+    r.run("brew", &["install", "opensearch"])?;
+    if r.dry_run {
+        return Ok("opensearch".into());
+    }
+    let prefix = PathBuf::from(r.output("brew", &["--prefix", "opensearch"])?.trim());
+    let home = prefix.join("libexec");
+    if !home.join("bin/opensearch").exists() {
+        bail!("OpenSearch was installed, but its program was not found in {}", home.display());
+    }
+    let bin = staging.join("bin");
+    fs::create_dir_all(&bin)?;
+    for (name, real) in [("elasticsearch", "opensearch"), ("elasticsearch-plugin", "opensearch-plugin")] {
+        let script = format!(
+            "#!/bin/bash\nexport OPENSEARCH_HOME=\"{h}\"\nexport OPENSEARCH_PATH_CONF=\"${{ES_PATH_CONF:-{h}/config}}\"\nexec \"{h}/bin/{real}\" \"$@\"\n",
+            h = home.display()
+        );
+        let path = bin.join(name);
+        fs::write(&path, script)?;
+        make_executable(&path)?;
+    }
+    #[cfg(unix)]
+    let _ = std::os::unix::fs::symlink(home.join("config"), staging.join("config"));
+    let listed = r.output("brew", &["list", "--versions", "opensearch"]).unwrap_or_default();
+    Ok(listed.split_whitespace().last().unwrap_or("opensearch").to_string())
+}
+
 // ---------- downloading ----------
 
 fn curl_ok(url: &str, head: bool) -> bool {
@@ -429,6 +463,9 @@ pub fn install(paths: &Paths, r: &Runner, c: &Component) -> Result<()> {
         }
         Component::Search => {
             let major = crate::settings::Settings::load(paths).search_version;
+            if major == "opensearch" {
+                install_opensearch(r, &staging)?
+            } else {
             let archive = dl.join("elasticsearch.tar.gz");
             let mut chosen: Option<String> = None;
             if r.dry_run {
@@ -456,6 +493,7 @@ pub fn install(paths: &Paths, r: &Runner, c: &Component) -> Result<()> {
             let name = url.rsplit('/').next().unwrap_or("8").trim_end_matches(".tar.gz").trim_start_matches("elasticsearch-");
             // Keep just the number, like 8.19.21, without "-darwin-x86_64".
             name.split("-darwin").next().unwrap_or(name).split("-linux").next().unwrap_or(name).to_string()
+            }
         }
         Component::Mysql => {
             let archive = dl.join("mysql.tar.gz");

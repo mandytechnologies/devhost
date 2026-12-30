@@ -298,17 +298,21 @@ fn write_search_config(paths: &Paths, st: &Settings) -> Result<()> {
     }
     let heap = st.search_heap_mb.max(256);
     fs::write(conf.join("jvm.options.d/devhost.options"), format!("-Xms{heap}m\n-Xmx{heap}m\n"))?;
+    let opensearch = st.search_version == "opensearch";
+    let extra = if opensearch {
+        "plugins.security.disabled: true\ncompatibility.override_main_response_version: true\n"
+    } else {
+        "xpack.security.enabled: false\nxpack.ml.enabled: false\ningest.geoip.downloader.enabled: false\n"
+    };
     let yml = format!(
         "cluster.name: devhost\nnode.name: devhost\npath.data: \"{data}\"\npath.logs: \"{logs}\"\n\
          network.host: 127.0.0.1\nhttp.port: {port}\ndiscovery.type: single-node\n\
-         xpack.security.enabled: false\nxpack.ml.enabled: false\n\
-         ingest.geoip.downloader.enabled: false\n\
-         cluster.routing.allocation.disk.threshold_enabled: false\n",
+         {extra}cluster.routing.allocation.disk.threshold_enabled: false\n",
         data = paths.search_data().display(),
         logs = paths.logs_dir().join("search").display(),
         port = st.search_port,
     );
-    fs::write(conf.join("elasticsearch.yml"), yml)?;
+    fs::write(conf.join(if opensearch { "opensearch.yml" } else { "elasticsearch.yml" }), yml)?;
     fs::create_dir_all(paths.logs_dir().join("search"))?;
     Ok(())
 }
@@ -418,11 +422,11 @@ pub fn set_search_enabled(paths: &Paths, r: &Runner, on: bool) -> Result<()> {
     refresh_search_sites(paths, r)
 }
 
-/// Change version ("8" or "7"), port or memory. Restarts the engine if it is running.
+/// Change engine and version ("8" or "7" for Elasticsearch, "opensearch"), port or memory. Restarts the engine if it is running.
 /// A different version needs a new download, and the old data is not compatible: it is moved aside.
 pub fn set_search_options(paths: &Paths, r: &Runner, major: &str, port: u16, heap_mb: u32) -> Result<()> {
-    if major != "8" && major != "7" {
-        bail!("choose Elasticsearch 8 or 7");
+    if major != "8" && major != "7" && major != "opensearch" {
+        bail!("choose Elasticsearch 8, Elasticsearch 7 or OpenSearch");
     }
     if port < 1024 {
         bail!("pick a port of 1024 or higher");

@@ -301,6 +301,28 @@ pub fn opensearch_candidates(p: Platform, major: &str) -> Vec<String> {
         .collect()
 }
 
+/// The newest version of a search engine that can be downloaded now, like "8.19.24" or "2.19.5". None if the
+/// download site cannot be reached.
+pub fn newest_search_version(c: &Component) -> Option<String> {
+    let p = Platform::current();
+    let (urls, prefix, cut) = match c {
+        Component::Search => (search_candidates(p, "8"), "elasticsearch-", "-darwin"),
+        Component::Search7 => (search_candidates(p, "7"), "elasticsearch-", "-darwin"),
+        Component::OpenSearch => (opensearch_candidates(p, "2"), "opensearch-min-", "-linux"),
+        Component::OpenSearch3 => (opensearch_candidates(p, "3"), "opensearch-min-", "-linux"),
+        _ => return None,
+    };
+    let url = urls.into_iter().find(|u| curl_ok(u, true))?;
+    let file = url.rsplit('/').next()?.trim_end_matches(".tar.gz");
+    Some(file.trim_start_matches(prefix).split(cut).next()?.to_string())
+}
+
+/// Is version `latest` newer than `installed`? Compares the numbers part by part ("8.19.9" < "8.19.10").
+pub fn is_newer(latest: &str, installed: &str) -> bool {
+    let parse = |v: &str| v.split('.').map(|n| n.parse::<u32>().unwrap_or(0)).collect::<Vec<_>>();
+    parse(latest) > parse(installed)
+}
+
 /// A Java 21 for the Mac (Temurin), which OpenSearch 2.19 runs on.
 pub fn java_for_opensearch_url(p: Platform) -> String {
     let arch = if p.arm { "aarch64" } else { "x64" };
@@ -664,6 +686,14 @@ mod tests {
         let p = Progress::download("x", 50, 200);
         assert_eq!(p.percent, Some(25));
         assert_eq!(Progress::download("x", 5, 0).percent, None);
+    }
+
+    #[test]
+    fn newer_versions_compare_by_number() {
+        assert!(is_newer("8.19.10", "8.19.9"));
+        assert!(is_newer("2.19.2", "2.19.1"));
+        assert!(!is_newer("8.19.21", "8.19.21"));
+        assert!(!is_newer("8.19.20", "8.19.21"));
     }
 
     #[test]

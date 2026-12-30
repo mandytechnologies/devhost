@@ -321,7 +321,7 @@ function update() {
     if (rows) { rows.innerHTML = rowsHtml(); $('#sub').textContent = subText(); $('#bar').innerHTML = barHtml(); $('#svcbtn').innerHTML = svcBtnHtml(); }
     else render();
   } else if (S.page === 'services' || S.page === 'databases' || S.page === 'mail' || S.page === 'search') {
-    const sig = JSON.stringify([S.page, S.services, S.sites, S.components, S.checks, S.busy, S.engBusy, S.dl, S.search, S.dbs, S.dbSel, S.cfg && [S.cfg.http_port, S.cfg.https_port, S.cfg.mysql_port]]);
+    const sig = JSON.stringify([S.page, S.services, S.sites, S.components, S.checks, S.busy, S.engBusy, S.engUpd, S.dl, S.search, S.dbs, S.dbSel, S.cfg && [S.cfg.http_port, S.cfg.https_port, S.cfg.mysql_port]]);
     if (sig !== S.sig) { render(); S.sig = sig; }
   }
   syncPanel();
@@ -680,6 +680,15 @@ async function loadSearch() {
   if (S.page === 'search') render();
 }
 
+// The result of "Check for updates" for one engine.
+function updateLine(e) {
+  const u = (S.engUpd || []).find((x) => x.id === e.id);
+  if (!u) return '';
+  if (u.latest == null) return '<p class="s" style="margin:8px 0 0;color:var(--soft)">Could not check. Are you online?</p>';
+  if (!u.available) return `<p class="s" style="margin:8px 0 0;color:var(--soft)">✓ Up to date (${esc(cleanVer(u.installed))})</p>`;
+  return `<div class="line" style="margin-top:8px;padding:8px 10px"><div class="grow"><div class="t">Update available</div><div class="s mono">${esc(cleanVer(u.installed))} → ${esc(u.latest)}</div></div><button class="btn sm" data-searchupdate="${e.id}">Update</button></div>`;
+}
+
 function engineCard(e) {
   const ok = e.enabled && e.running;
   const eb = (S.engBusy || {})[e.id];
@@ -698,6 +707,7 @@ function engineCard(e) {
     <div class="portrow" style="grid-template-columns:76px 110px 1fr"><label for="s-port-${e.id}">Port</label><input class="field mono" id="s-port-${e.id}" inputmode="numeric" value="${e.port}"><span class="s">Default ${ENGINE_PORTS[e.id]}</span></div>
     <div class="portrow" style="grid-template-columns:76px 110px 1fr"><label for="s-heap-${e.id}">Memory</label><input class="field mono" id="s-heap-${e.id}" inputmode="numeric" value="${e.heap_mb}"><span class="s">MB. 512 is enough</span></div>
     ${note ? `<p class="s" style="margin:8px 0 0;color:var(--soft)">${note}</p>` : ''}
+    ${updateLine(e)}
     <div class="stack" style="margin-top:10px"><button class="btn sm" data-searchsave="${e.id}">Save settings</button></div>
   </div>`;
 }
@@ -713,7 +723,7 @@ function pageSearch() {
   return `<div class="head" data-tauri-drag-region><div data-tauri-drag-region><h1>Search</h1><div class="sub">${sub}</div></div></div>
     <div class="scroll"><div class="body">
       ${S.dl || S.busy.search ? `<div class="card" role="status"><div class="t" style="font-weight:600">${esc(S.dl || S.busy.search)}</div><div class="bar${S.dlPct == null ? ' ind' : ''}" aria-hidden="true"><span style="${S.dlPct == null ? '' : `width:${S.dlPct}%`}"></span></div></div>` : ''}
-      <div class="sec">Engines</div>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px"><div class="sec" style="margin:0">Engines</div><button class="btn ghost sm" data-searchcheck>Check for updates</button></div>
       ${anyOn ? '' : '<div class="card"><h3>Search is off</h3><p>Pick a version for a site below, or turn one on here. A version is downloaded the first time (Elasticsearch about 600 MB, OpenSearch about 300 MB). Versions run side by side on their own ports.</p></div>'}
       <div class="engines">${v.engines.map(engineCard).join('')}</div>
       <div class="sec">Sites</div>${sites}
@@ -934,6 +944,22 @@ function onDocClick(e) {
     return act('search', busyText, () => invoke('set_search_enabled', { engine: id, on }), `${nm} is ${on ? 'on' : 'off'}`)
       .then(loadSearch)
       .finally(() => { delete S.engBusy[id]; update(); });
+  }
+  if (t.closest('[data-searchcheck]')) {
+    return act('search', 'Checking for engine updates…', () => invoke('check_search_updates'), (list) => {
+      S.engUpd = list;
+      if (!list.length) return 'No search engine is downloaded yet';
+      const n = list.filter((u) => u.available).length;
+      return n ? `${n} update${n > 1 ? 's' : ''} available` : list.some((u) => u.latest == null) ? 'Could not check. Are you online?' : 'Everything is up to date';
+    }).then(() => update());
+  }
+  const su = get('data-searchupdate');
+  if (su) {
+    const nm = ENGINES[su] || su;
+    S.engBusy = { ...(S.engBusy || {}), [su]: 'on' };
+    return act('search', `Updating ${nm}…`, () => invoke('update_search_engine', { engine: su }), `${nm} updated`)
+      .then(() => { S.engUpd = (S.engUpd || []).filter((u) => u.id !== su); return loadSearch(); })
+      .finally(() => { delete S.engBusy[su]; update(); });
   }
   const sv = get('data-searchsave');
   if (sv) {

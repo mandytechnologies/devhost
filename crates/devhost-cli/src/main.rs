@@ -186,6 +186,11 @@ enum SearchCmd {
         #[arg(value_parser = ["elasticsearch", "elasticsearch7", "opensearch", "opensearch3"])]
         engine: String,
     },
+    /// Look for newer engine versions. With an engine name, download its newest version
+    Update {
+        #[arg(value_parser = ["elasticsearch", "elasticsearch7", "opensearch", "opensearch3"])]
+        engine: Option<String>,
+    },
     /// Delete all of one site's indexes (only those starting with the site's prefix)
     Clear { name: String },
 }
@@ -542,6 +547,23 @@ fn run() -> Result<()> {
                         memory.unwrap_or(cur.heap_mb),
                     )?;
                     println!("✓ {eng} settings saved");
+                }
+                SearchCmd::Update { engine: None } => {
+                    let list = engine::check_search_updates(&paths);
+                    if list.is_empty() {
+                        println!("No search engine is downloaded yet");
+                    }
+                    for u in list {
+                        match (&u.latest, u.available) {
+                            (Some(l), true) => println!("{}: {} -> {} available. Run: devhost search update {}", u.name, u.installed, l, u.id),
+                            (Some(_), false) => println!("{}: {} is up to date", u.name, u.installed),
+                            (None, _) => println!("{}: {} (could not check, are you online?)", u.name, u.installed),
+                        }
+                    }
+                }
+                SearchCmd::Update { engine: Some(eng) } => {
+                    engine::update_search_engine(&paths, &runner, &eng)?;
+                    println!("✓ {eng} updated");
                 }
                 SearchCmd::Site { name, state } => {
                     engine::set_site_search(&paths, &runner, &name, state == "on")?;

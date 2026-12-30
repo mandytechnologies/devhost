@@ -285,6 +285,20 @@ async fn set_search_enabled(engine: String, on: bool) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn check_search_updates() -> Result<Vec<engine::EngineUpdate>, String> {
+    blocking(move || Ok(engine::check_search_updates(&Paths::discover()?))).await
+}
+
+#[tauri::command]
+async fn update_search_engine(engine: String) -> Result<(), String> {
+    blocking(move || {
+        let _g = lock();
+        engine::update_search_engine(&Paths::discover()?, &runner(), &engine)
+    })
+    .await
+}
+
+#[tauri::command]
 async fn set_search_options(engine: String, port: u16, heap_mb: u32) -> Result<(), String> {
     blocking(move || {
         let _g = lock();
@@ -834,6 +848,8 @@ fn main() {
             search_view,
             set_search_enabled,
             set_search_options,
+            check_search_updates,
+            update_search_engine,
             set_site_search,
             set_site_engine,
             clear_site_indexes,

@@ -521,6 +521,49 @@ fn ensure_engine(paths: &Paths, r: &Runner, eng: Eng) -> Result<()> {
     Ok(())
 }
 
+/// One installed engine and whether a newer version can be downloaded.
+#[derive(Debug, Clone, Serialize)]
+pub struct EngineUpdate {
+    pub id: String,
+    pub name: String,
+    pub installed: String,
+    /// The newest version found, or None if the download site could not be reached.
+    pub latest: Option<String>,
+    pub available: bool,
+}
+
+/// Look for newer versions of the search engines that are downloaded. Nothing is changed.
+pub fn check_search_updates(paths: &Paths) -> Vec<EngineUpdate> {
+    Eng::ALL
+        .iter()
+        .filter(|e| e.component().installed(paths))
+        .map(|e| {
+            let installed = e.component().version(paths).unwrap_or_default();
+            let latest = components::newest_search_version(&e.component());
+            let available = latest.as_deref().map_or(false, |l| components::is_newer(l, &installed));
+            EngineUpdate { id: e.id().into(), name: e.name().into(), installed, latest, available }
+        })
+        .collect()
+}
+
+/// Download the newest version of one engine and switch to it. The old program stays until the new one is
+/// ready, and the engine's data is not touched. An engine that was running is started again.
+pub fn update_search_engine(paths: &Paths, r: &Runner, engine: &str) -> Result<()> {
+    let eng = Eng::parse(engine)?;
+    if !eng.component().installed(paths) {
+        bail!("{} is not downloaded yet", eng.name());
+    }
+    let was_running = proc::is_running(paths, eng.proc());
+    if was_running {
+        proc::stop(r, paths, eng.proc())?;
+    }
+    let done = components::install(paths, r, &eng.component());
+    if was_running {
+        ensure_engine(paths, r, eng)?;
+    }
+    done
+}
+
 /// Start every search engine that is switched on.
 fn ensure_search(paths: &Paths, r: &Runner) -> Result<()> {
     for eng in Eng::ALL {

@@ -433,10 +433,11 @@ fn write_engine_config(paths: &Paths, st: &Settings, eng: Eng) -> Result<()> {
     let heap = eng.heap(st).max(256);
     fs::write(conf.join("jvm.options.d/devhost.options"), format!("-Xms{heap}m\n-Xmx{heap}m\n"))?;
     // The OpenSearch "min" download has no security plugin and needs no extra settings.
-    let extra = if eng.is_os() {
-        ""
-    } else {
-        "xpack.security.enabled: false\nxpack.ml.enabled: false\ningest.geoip.downloader.enabled: false\n"
+    let extra = match eng {
+        Eng::Os | Eng::Os3 => "",
+        // Elasticsearch 8 blocks sorting on "_id" unless this is on, and Magento needs it. 7.x allows it already.
+        Eng::Es => "xpack.security.enabled: false\nxpack.ml.enabled: false\ningest.geoip.downloader.enabled: false\nindices.id_field_data.enabled: true\n",
+        Eng::Es7 => "xpack.security.enabled: false\nxpack.ml.enabled: false\ningest.geoip.downloader.enabled: false\n",
     };
     let yml = format!(
         "cluster.name: devhost\nnode.name: devhost\npath.data: \"{data}\"\npath.logs: \"{logs}\"\n\

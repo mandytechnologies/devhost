@@ -738,6 +738,23 @@ async fn install_update(app: AppHandle) -> Result<(), String> {
     app.restart();
 }
 
+/// Stop the web server, PHP, database, search engines and mail catcher before leaving.
+fn stop_on_quit() {
+    // Let a job that is already running finish, but never leave the app unable to quit.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let _guard = loop {
+        match BUSY.try_lock() {
+            Ok(guard) => break Some(guard),
+            Err(std::sync::TryLockError::Poisoned(e)) => break Some(e.into_inner()),
+            Err(_) if std::time::Instant::now() >= deadline => break None,
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(100)),
+        }
+    };
+    if let Ok(p) = Paths::discover() {
+        let _ = engine::shutdown_all(&p, &runner());
+    }
+}
+
 fn show_main(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.show();
@@ -832,14 +849,8 @@ fn main() {
                     "mail" => {
                         let _ = app::open_web(app::MAIL_URL);
                     }
-                    "quit" => {
-                        // Stop the web server, PHP, database and mail catcher before leaving.
-                        let _g = lock();
-                        if let Ok(p) = Paths::discover() {
-                            let _ = engine::shutdown_all(&p, &runner());
-                        }
-                        app.exit(0)
-                    }
+                    // The services are stopped on the way out, see RunEvent::Exit.
+                    "quit" => app.exit(0),
                     _ => {}
                 })
                 .build(app)?;
@@ -926,6 +937,8 @@ fn main() {
         // Clicking the Dock icon brings the window back.
         #[cfg(target_os = "macos")]
         tauri::RunEvent::Reopen { .. } => show_main(handle),
+        // Every way of quitting ends here: the menu bar item, Cmd+Q, the Dock and the app menu.
+        tauri::RunEvent::Exit => stop_on_quit(),
         _ => {
             let _ = handle;
         }

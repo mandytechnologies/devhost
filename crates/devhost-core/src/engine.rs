@@ -25,6 +25,7 @@ const APACHE: &str = "apache";
 const MYSQL: &str = "mysql";
 const MAILPIT: &str = "mailpit";
 const SEARCH: &str = "search";
+const OPENSEARCH: &str = "opensearch";
 
 fn php_service(minor: &str) -> String {
     format!("php-{minor}")
@@ -94,8 +95,14 @@ pub fn needed_for(cfg: &SiteConfig) -> Vec<Component> {
     if !skip_db() {
         v.push(Component::Mysql);
     }
-    if Paths::discover().map(|p| Settings::load(&p).search_enabled).unwrap_or(false) {
-        v.push(Component::Search);
+    if let Ok(p) = Paths::discover() {
+        let st = Settings::load(&p);
+        if st.search_enabled {
+            v.push(Component::Search);
+        }
+        if st.opensearch_enabled {
+            v.push(Component::OpenSearch);
+        }
     }
     v
 }
@@ -273,61 +280,149 @@ fn ensure_mail(paths: &Paths, r: &Runner) -> Result<()> {
     proc::start(r, paths, MAILPIT, &components::mailpit_bin(paths), &args, &[])
 }
 
-// ---------- search engine (Elasticsearch) ----------
+// ---------- search engines (Elasticsearch and OpenSearch) ----------
+
+/// The two search engines. Each has its own switch, port, memory and data, and both can run together.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Eng {
+    Es,
+    Os,
+}
+
+impl Eng {
+    pub const ALL: [Eng; 2] = [Eng::Es, Eng::Os];
+
+    pub fn parse(id: &str) -> Result<Eng> {
+        match id {
+            "elasticsearch" | "search" | "es" => Ok(Eng::Es),
+            "opensearch" | "os" => Ok(Eng::Os),
+            _ => bail!("unknown search engine '{id}'. Use elasticsearch or opensearch"),
+        }
+    }
+    pub fn id(self) -> &'static str {
+        match self {
+            Eng::Es => "elasticsearch",
+            Eng::Os => "opensearch",
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Eng::Es => "Elasticsearch",
+            Eng::Os => "OpenSearch",
+        }
+    }
+    /// The name of the background program (pid and log files).
+    fn proc(self) -> &'static str {
+        match self {
+            Eng::Es => SEARCH,
+            Eng::Os => OPENSEARCH,
+        }
+    }
+    fn component(self) -> Component {
+        match self {
+            Eng::Es => Component::Search,
+            Eng::Os => Component::OpenSearch,
+        }
+    }
+    pub fn enabled(self, st: &Settings) -> bool {
+        match self {
+            Eng::Es => st.search_enabled,
+            Eng::Os => st.opensearch_enabled,
+        }
+    }
+    pub fn port(self, st: &Settings) -> u16 {
+        match self {
+            Eng::Es => st.search_port,
+            Eng::Os => st.opensearch_port,
+        }
+    }
+    fn heap(self, st: &Settings) -> u32 {
+        match self {
+            Eng::Es => st.search_heap_mb,
+            Eng::Os => st.opensearch_heap_mb,
+        }
+    }
+    fn data(self, paths: &Paths) -> PathBuf {
+        match self {
+            Eng::Es => paths.search_data(),
+            Eng::Os => paths.opensearch_data(),
+        }
+    }
+    fn conf(self, paths: &Paths) -> PathBuf {
+        match self {
+            Eng::Es => paths.search_conf(),
+            Eng::Os => paths.opensearch_conf(),
+        }
+    }
+    fn program(self, paths: &Paths) -> PathBuf {
+        match self {
+            Eng::Es => components::search_bin(paths, "elasticsearch"),
+            Eng::Os => components::opensearch_bin(paths, "opensearch"),
+        }
+    }
+    fn plugin_program(self, paths: &Paths) -> PathBuf {
+        match self {
+            Eng::Es => components::search_bin(paths, "elasticsearch-plugin"),
+            Eng::Os => components::opensearch_bin(paths, "opensearch-plugin"),
+        }
+    }
+}
 
 pub fn search_enabled(paths: &Paths) -> bool {
     Settings::load(paths).search_enabled
+}
+
+pub fn opensearch_enabled(paths: &Paths) -> bool {
+    Settings::load(paths).opensearch_enabled
 }
 
 fn search_ready(r: &Runner, port: u16) -> bool {
     r.succeeds("curl", &["-sf", "--max-time", "2", &format!("http://127.0.0.1:{port}/_cluster/health")])
 }
 
-/// The settings files for Elasticsearch: one small config of our own, so the downloaded
+/// The settings files for a search engine: one small config of our own, so the installed
 /// program is never edited. Memory, port and data folder come from DevHost's settings.
-fn write_search_config(paths: &Paths, st: &Settings) -> Result<()> {
-    let home = components::Component::Search.dir(paths);
-    let conf = paths.search_conf();
+fn write_engine_config(paths: &Paths, st: &Settings, eng: Eng) -> Result<()> {
+    let home = eng.component().dir(paths);
+    let conf = eng.conf(paths);
     fs::create_dir_all(conf.join("jvm.options.d"))?;
-    fs::create_dir_all(paths.search_data())?;
+    fs::create_dir_all(eng.data(paths))?;
     for f in ["jvm.options", "log4j2.properties"] {
         let from = home.join("config").join(f);
         if from.exists() {
             fs::copy(&from, conf.join(f))?;
         }
     }
-    let heap = st.search_heap_mb.max(256);
+    let heap = eng.heap(st).max(256);
     fs::write(conf.join("jvm.options.d/devhost.options"), format!("-Xms{heap}m\n-Xmx{heap}m\n"))?;
-    let opensearch = st.search_version == "opensearch";
-    let extra = if opensearch {
-        "plugins.security.disabled: true\ncompatibility.override_main_response_version: true\n"
-    } else {
-        "xpack.security.enabled: false\nxpack.ml.enabled: false\ningest.geoip.downloader.enabled: false\n"
+    let extra = match eng {
+        // The "min" download has no security plugin, so there is nothing to switch off.
+        Eng::Os => "compatibility.override_main_response_version: true\n",
+        Eng::Es => "xpack.security.enabled: false\nxpack.ml.enabled: false\ningest.geoip.downloader.enabled: false\n",
     };
     let yml = format!(
         "cluster.name: devhost\nnode.name: devhost\npath.data: \"{data}\"\npath.logs: \"{logs}\"\n\
          network.host: 127.0.0.1\nhttp.port: {port}\ndiscovery.type: single-node\n\
          {extra}cluster.routing.allocation.disk.threshold_enabled: false\n",
-        data = paths.search_data().display(),
-        logs = paths.logs_dir().join("search").display(),
-        port = st.search_port,
+        data = eng.data(paths).display(),
+        logs = paths.logs_dir().join(eng.proc()).display(),
+        port = eng.port(st),
     );
-    fs::write(conf.join(if opensearch { "opensearch.yml" } else { "elasticsearch.yml" }), yml)?;
-    fs::create_dir_all(paths.logs_dir().join("search"))?;
+    fs::write(conf.join(if eng == Eng::Os { "opensearch.yml" } else { "elasticsearch.yml" }), yml)?;
+    fs::create_dir_all(paths.logs_dir().join(eng.proc()))?;
     Ok(())
 }
 
 /// Magento and many plugins need these two analysis plugins. Installed once per download.
-fn ensure_search_plugins(paths: &Paths, r: &Runner) {
-    let home = components::Component::Search.dir(paths);
+fn ensure_engine_plugins(paths: &Paths, r: &Runner, eng: Eng) {
+    let home = eng.component().dir(paths);
     let marker = home.join(".devhost-plugins");
     if r.dry_run || marker.exists() {
         return;
     }
-    let bin = components::search_bin(paths, "elasticsearch-plugin");
-    let conf = s(&paths.search_conf());
-    let env = vec![("ES_PATH_CONF".to_string(), conf)];
-    println!("Adding the search engine's language plugins (analysis-icu, analysis-phonetic)...");
+    let bin = eng.plugin_program(paths);
+    let env = engine_env(paths, eng);
+    println!("Adding {}'s language plugins (analysis-icu, analysis-phonetic)...", eng.name());
     match r.run_quiet_env(&s(&bin), &["install", "--batch", "analysis-icu", "analysis-phonetic"], &env) {
         Ok(()) => {
             let _ = fs::write(&marker, "");
@@ -336,43 +431,73 @@ fn ensure_search_plugins(paths: &Paths, r: &Runner) {
     }
 }
 
-fn ensure_search(paths: &Paths, r: &Runner) -> Result<()> {
+/// Settings the engine's own start script reads. OpenSearch also needs to know where its Java is.
+fn engine_env(paths: &Paths, eng: Eng) -> Vec<(String, String)> {
+    let conf = s(&eng.conf(paths));
+    match eng {
+        Eng::Es => vec![("ES_PATH_CONF".to_string(), conf)],
+        Eng::Os => vec![
+            ("OPENSEARCH_PATH_CONF".to_string(), conf),
+            ("OPENSEARCH_JAVA_HOME".to_string(), s(&components::opensearch_java_home(&Component::OpenSearch.dir(paths)))),
+        ],
+    }
+}
+
+/// Install (if needed) and start one engine, when it is switched on.
+fn ensure_engine(paths: &Paths, r: &Runner, eng: Eng) -> Result<()> {
     let st = Settings::load(paths);
-    if !st.search_enabled {
+    if !eng.enabled(&st) {
         return Ok(());
     }
-    components::ensure(paths, r, &[components::Component::Search])?;
-    if proc::is_running(paths, SEARCH) {
+    components::ensure(paths, r, &[eng.component()])?;
+    if proc::is_running(paths, eng.proc()) {
         return Ok(());
     }
-    write_search_config(paths, &st)?;
-    ensure_search_plugins(paths, r);
-    let env = vec![("ES_PATH_CONF".to_string(), s(&paths.search_conf()))];
-    proc::start(r, paths, SEARCH, &components::search_bin(paths, "elasticsearch"), &[], &env)?;
+    write_engine_config(paths, &st, eng)?;
+    ensure_engine_plugins(paths, r, eng);
+    let env = engine_env(paths, eng);
+    proc::start(r, paths, eng.proc(), &eng.program(paths), &[], &env)?;
     // The program is a script: keep only the pid so DevHost does not mistake it for another program.
     if !r.dry_run {
-        if let Ok(text) = fs::read_to_string(paths.pid_file(SEARCH)) {
+        if let Ok(text) = fs::read_to_string(paths.pid_file(eng.proc())) {
             if let Some(pid) = text.split_whitespace().next() {
-                let _ = fs::write(paths.pid_file(SEARCH), pid);
+                let _ = fs::write(paths.pid_file(eng.proc()), pid);
             }
         }
     }
-    let port = st.search_port;
-    proc::wait_until(r, "The search engine", 180, || search_ready(r, port))
-        .map_err(|e| anyhow::anyhow!("{e}{}", log_tail(paths, "search")))
+    let port = eng.port(&st);
+    proc::wait_until(r, &format!("{}", eng.name()), 180, || search_ready(r, port))
+        .map_err(|e| anyhow::anyhow!("{e}{}", log_tail(paths, eng.proc())))
+}
+
+/// Start every search engine that is switched on.
+fn ensure_search(paths: &Paths, r: &Runner) -> Result<()> {
+    for eng in Eng::ALL {
+        ensure_engine(paths, r, eng)?;
+    }
+    Ok(())
+}
+
+/// One engine on the Search page.
+#[derive(Debug, Clone, Serialize)]
+pub struct EngineView {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub running: bool,
+    pub installed: bool,
+    pub version: Option<String>,
+    /// Elasticsearch: "8" or "7". OpenSearch: "latest" (the version Homebrew has).
+    pub major: String,
+    pub port: u16,
+    pub heap_mb: u32,
+    pub url: String,
 }
 
 /// What the Search page shows.
 #[derive(Debug, Clone, Serialize)]
 pub struct SearchView {
-    pub enabled: bool,
-    pub running: bool,
-    pub installed: bool,
-    pub version: Option<String>,
-    pub major: String,
-    pub port: u16,
-    pub heap_mb: u32,
-    pub url: String,
+    pub engines: Vec<EngineView>,
     pub sites: Vec<SearchSite>,
 }
 
@@ -382,20 +507,31 @@ pub struct SearchSite {
     pub domain: String,
     pub on: bool,
     pub prefix: String,
+    /// "elasticsearch" or "opensearch".
+    pub engine: String,
+}
+
+pub fn engine_view(paths: &Paths, st: &Settings, eng: Eng) -> EngineView {
+    let comp = eng.component();
+    EngineView {
+        id: eng.id().into(),
+        name: eng.name().into(),
+        enabled: eng.enabled(st),
+        running: proc::is_running(paths, eng.proc()),
+        installed: comp.installed(paths),
+        version: comp.version(paths),
+        major: if eng == Eng::Es { st.search_version.clone() } else { "latest".into() },
+        port: eng.port(st),
+        heap_mb: eng.heap(st),
+        url: format!("http://127.0.0.1:{}", eng.port(st)),
+    }
 }
 
 pub fn search_view(paths: &Paths) -> SearchView {
     let st = Settings::load(paths);
     let reg = Registry::load(paths).unwrap_or_default();
     SearchView {
-        enabled: st.search_enabled,
-        running: proc::is_running(paths, SEARCH),
-        installed: components::Component::Search.installed(paths),
-        version: components::Component::Search.version(paths),
-        major: st.search_version.clone(),
-        port: st.search_port,
-        heap_mb: st.search_heap_mb,
-        url: format!("http://127.0.0.1:{}", st.search_port),
+        engines: Eng::ALL.iter().map(|e| engine_view(paths, &st, *e)).collect(),
         sites: reg
             .sites
             .values()
@@ -404,29 +540,35 @@ pub fn search_view(paths: &Paths) -> SearchView {
                 domain: e.domain.clone(),
                 on: e.search,
                 prefix: format!("{}_", e.name.replace('-', "_")),
+                engine: e.search_engine.clone(),
             })
             .collect(),
     }
 }
 
-/// Switch the search engine on or off. Off stops it; sites stop receiving its address.
-pub fn set_search_enabled(paths: &Paths, r: &Runner, on: bool) -> Result<()> {
+/// Switch one search engine on or off. Off stops it; sites that use it stop receiving its address.
+pub fn set_search_enabled(paths: &Paths, r: &Runner, engine: &str, on: bool) -> Result<()> {
+    let eng = Eng::parse(engine)?;
     let mut st = Settings::load(paths);
-    st.search_enabled = on;
+    match eng {
+        Eng::Es => st.search_enabled = on,
+        Eng::Os => st.opensearch_enabled = on,
+    }
     save_settings(paths, r, &st)?;
     if on {
-        ensure_search(paths, r)?;
+        ensure_engine(paths, r, eng)?;
     } else {
-        proc::stop(r, paths, SEARCH)?;
+        proc::stop(r, paths, eng.proc())?;
     }
-    refresh_search_sites(paths, r)
+    refresh_search_sites(paths, r, Some(eng))
 }
 
-/// Change engine and version ("8" or "7" for Elasticsearch, "opensearch"), port or memory. Restarts the engine if it is running.
-/// A different version needs a new download, and the old data is not compatible: it is moved aside.
-pub fn set_search_options(paths: &Paths, r: &Runner, major: &str, port: u16, heap_mb: u32) -> Result<()> {
-    if major != "8" && major != "7" && major != "opensearch" {
-        bail!("choose Elasticsearch 8, Elasticsearch 7 or OpenSearch");
+/// Change an engine's version (Elasticsearch only: "8" or "7"), port or memory. Restarts it if it is running.
+/// A different Elasticsearch version needs a new download, and the old data is not compatible: it is moved aside.
+pub fn set_search_options(paths: &Paths, r: &Runner, engine: &str, major: &str, port: u16, heap_mb: u32) -> Result<()> {
+    let eng = Eng::parse(engine)?;
+    if eng == Eng::Es && major != "8" && major != "7" {
+        bail!("choose Elasticsearch 8 or Elasticsearch 7");
     }
     if port < 1024 {
         bail!("pick a port of 1024 or higher");
@@ -435,77 +577,116 @@ pub fn set_search_options(paths: &Paths, r: &Runner, major: &str, port: u16, hea
         bail!("memory must be between 256 and 8192 MB");
     }
     let old = Settings::load(paths);
-    if port != old.search_port {
+    let other = if eng == Eng::Es { Eng::Os } else { Eng::Es };
+    if port == other.port(&old) {
+        bail!("port {port} is used by {}. Pick another port", other.name());
+    }
+    if port != eng.port(&old) {
         if let Some(name) = port_busy(paths, port) {
             bail!("port {port} is used by '{name}'");
         }
     }
-    let was_running = proc::is_running(paths, SEARCH);
+    let was_running = proc::is_running(paths, eng.proc());
     if was_running {
-        proc::stop(r, paths, SEARCH)?;
+        proc::stop(r, paths, eng.proc())?;
     }
     let mut st = old.clone();
-    st.search_port = port;
-    st.search_heap_mb = heap_mb;
-    if st.search_version != major {
-        st.search_version = major.to_string();
-        let dir = components::Component::Search.dir(paths);
-        let _ = fs::remove_dir_all(&dir);
-        if paths.search_data().exists() {
-            let aside = paths.search_dir().join(format!("data-v{}", old.search_version));
-            let _ = fs::remove_dir_all(&aside);
-            let _ = fs::rename(paths.search_data(), aside);
+    let mut version_changed = false;
+    match eng {
+        Eng::Es => {
+            st.search_port = port;
+            st.search_heap_mb = heap_mb;
+            if st.search_version != major {
+                version_changed = true;
+                st.search_version = major.to_string();
+                let _ = fs::remove_dir_all(Component::Search.dir(paths));
+                if paths.search_data().exists() {
+                    let aside = paths.search_dir().join(format!("data-v{}", old.search_version));
+                    let _ = fs::remove_dir_all(&aside);
+                    let _ = fs::rename(paths.search_data(), aside);
+                }
+            }
+        }
+        Eng::Os => {
+            st.opensearch_port = port;
+            st.opensearch_heap_mb = heap_mb;
         }
     }
     save_settings(paths, r, &st)?;
-    if st.search_enabled && (was_running || st.search_version != old.search_version) {
-        ensure_search(paths, r)?;
+    if eng.enabled(&st) && (was_running || version_changed) {
+        ensure_engine(paths, r, eng)?;
     }
-    refresh_search_sites(paths, r)
+    refresh_search_sites(paths, r, Some(eng))
 }
 
 /// Rewrite the Apache files of running sites so the search address matches the settings.
-fn refresh_search_sites(paths: &Paths, r: &Runner) -> Result<()> {
+fn refresh_search_sites(paths: &Paths, r: &Runner, only: Option<Eng>) -> Result<()> {
     let reg = Registry::load(paths)?;
-    for e in reg.sites.values().filter(|e| e.search && paths.enabled_file(&e.name).exists()) {
+    // Only the sites that use this engine need a restart.
+    let uses = |e: &crate::registry::SiteEntry| match only {
+        Some(eng) => (e.search_engine == "opensearch") == (eng == Eng::Os),
+        None => true,
+    };
+    for e in reg.sites.values().filter(|e| e.search && uses(e) && paths.enabled_file(&e.name).exists()) {
         let _ = start_site(paths, r, &e.root);
     }
     Ok(())
 }
 
-/// Turn the search engine on or off for one site. Turning it on also switches the engine on.
-/// The choice is saved in the project's devhost.yaml, so it survives moving the project.
-pub fn set_site_search(paths: &Paths, r: &Runner, name: &str, on: bool) -> Result<()> {
+/// Save a site's search choice in its devhost.yaml and the registry, then restart it if it is running.
+fn apply_site_search(paths: &Paths, r: &Runner, name: &str, on: Option<bool>, engine: Option<Eng>) -> Result<()> {
     let reg = Registry::load(paths)?;
     let Some(entry) = reg.sites.get(name) else { bail!("no site named '{name}'") };
     let root = entry.root.clone();
     let file = root.join(CONFIG_FILE);
     let mut cfg = SiteConfig::load(&file)?;
-    cfg.search = on;
+    if let Some(on) = on {
+        cfg.search = on;
+    }
+    if let Some(e) = engine {
+        cfg.search_engine = e.id().to_string();
+    }
     cfg.save(&file)?;
-    if on && !search_enabled(paths) {
-        set_search_enabled(paths, r, true)?;
+    let eng = Eng::parse(&cfg.search_engine)?;
+    // Using an engine that is switched off turns it on.
+    if cfg.search && !eng.enabled(&Settings::load(paths)) {
+        set_search_enabled(paths, r, eng.id(), true)?;
     }
     if paths.enabled_file(name).exists() {
         start_site(paths, r, &root)?;
     } else {
         let mut reg = Registry::load(paths)?;
         if let Some(e) = reg.sites.get_mut(name) {
-            e.search = on;
+            e.search = cfg.search;
+            e.search_engine = cfg.search_engine.clone();
         }
         reg.save(paths)?;
     }
     Ok(())
 }
 
+/// Turn search on or off for one site. Turning it on also switches its engine on.
+/// The choice is saved in the project's devhost.yaml, so it survives moving the project.
+pub fn set_site_search(paths: &Paths, r: &Runner, name: &str, on: bool) -> Result<()> {
+    apply_site_search(paths, r, name, Some(on), None)
+}
+
+/// Choose which engine one site uses ("elasticsearch" or "opensearch").
+pub fn set_site_engine(paths: &Paths, r: &Runner, name: &str, engine: &str) -> Result<()> {
+    let eng = Eng::parse(engine)?;
+    apply_site_search(paths, r, name, None, Some(eng))
+}
+
 /// Delete every index that starts with the site's prefix (and nothing else).
 pub fn clear_site_indexes(paths: &Paths, r: &Runner, name: &str) -> Result<String> {
     let st = Settings::load(paths);
-    if !proc::is_running(paths, SEARCH) {
-        bail!("the search engine is not running");
+    let reg = Registry::load(paths)?;
+    let eng = reg.sites.get(name).map(|e| Eng::parse(&e.search_engine).unwrap_or(Eng::Es)).unwrap_or(Eng::Es);
+    if !proc::is_running(paths, eng.proc()) {
+        bail!("{} is not running", eng.name());
     }
     let prefix = format!("{}_", name.replace('-', "_"));
-    let base = format!("http://127.0.0.1:{}", st.search_port);
+    let base = format!("http://127.0.0.1:{}", eng.port(&st));
     let list = r.output("curl", &["-sf", "--max-time", "10", &format!("{base}/_cat/indices/{prefix}*?h=index")])?;
     let names: Vec<&str> = list.split_whitespace().filter(|n| n.starts_with(&prefix)).collect();
     for n in &names {
@@ -806,6 +987,7 @@ pub fn shutdown_all(paths: &Paths, r: &Runner) -> Result<()> {
     }
     proc::stop(r, paths, MAILPIT)?;
     proc::stop(r, paths, SEARCH)?;
+    proc::stop(r, paths, OPENSEARCH)?;
     proc::stop(r, paths, MYSQL)?;
     Ok(())
 }
@@ -842,6 +1024,7 @@ pub struct SiteStatus {
     pub aliases: Vec<String>,
     pub running: bool,
     pub search: bool,
+    pub search_engine: String,
 }
 
 pub fn list_sites(paths: &Paths, _r: &Runner) -> Result<Vec<SiteStatus>> {
@@ -872,6 +1055,7 @@ pub fn list_sites(paths: &Paths, _r: &Runner) -> Result<Vec<SiteStatus>> {
                 aliases: e.aliases.clone(),
                 running: web && paths.enabled_file(&e.name).exists(),
                 search: e.search,
+                search_engine: e.search_engine.clone(),
             }
         })
         .collect())
@@ -1152,7 +1336,7 @@ fn port_owner(port: u16) -> Option<(i32, String)> {
 
 fn port_check(paths: &Paths, port: u16, label: &str) -> Check {
     let ours = |pid: i32| {
-        ["apache", "mysql", "mailpit", "search"].iter().any(|n| {
+        ["apache", "mysql", "mailpit", "search", "opensearch"].iter().any(|n| {
             fs::read_to_string(paths.pid_file(n)).ok().and_then(|t| t.split_whitespace().next().and_then(|p| p.parse::<i32>().ok())) == Some(pid)
         })
     };
@@ -1198,14 +1382,15 @@ pub fn doctor(paths: &Paths, _r: &Runner) -> Vec<Check> {
         out.push(port_check(paths, mp, &format!("Port {mp} is free for the database")));
     }
     let st = Settings::load(paths);
-    if st.search_enabled {
+    for eng in Eng::ALL.iter().filter(|e| e.enabled(&st)) {
         out.push(Check {
-            label: "Search engine (Elasticsearch) is downloaded".into(),
-            ok: Component::Search.installed(paths),
-            hint: "It downloads the next time you press Start services".into(),
+            label: format!("{} is installed", eng.name()),
+            ok: eng.component().installed(paths),
+            hint: "It installs the next time you press Start services".into(),
         });
-        if !proc::is_running(paths, SEARCH) {
-            out.push(port_check(paths, st.search_port, &format!("Port {} is free for the search engine", st.search_port)));
+        if !proc::is_running(paths, eng.proc()) {
+            let port = eng.port(&st);
+            out.push(port_check(paths, port, &format!("Port {port} is free for {}", eng.name())));
         }
     }
     let reg = Registry::load(paths).unwrap_or_default();

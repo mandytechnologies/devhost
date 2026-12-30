@@ -11,6 +11,7 @@ pub const DEFAULT_HTTPS_PORT: u16 = 443;
 pub const DEFAULT_MYSQL_PORT: u16 = 3306;
 pub const DEFAULT_DB_PASSWORD: &str = "root";
 pub const DEFAULT_SEARCH_PORT: u16 = 9200;
+pub const DEFAULT_OPENSEARCH_PORT: u16 = 9201;
 
 fn http() -> u16 { DEFAULT_HTTP_PORT }
 fn https() -> u16 { DEFAULT_HTTPS_PORT }
@@ -20,6 +21,7 @@ fn yes() -> bool { true }
 fn search_port() -> u16 { DEFAULT_SEARCH_PORT }
 fn search_version() -> String { "8".to_string() }
 fn search_heap() -> u32 { 512 }
+fn opensearch_port() -> u16 { DEFAULT_OPENSEARCH_PORT }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Settings {
@@ -43,7 +45,7 @@ pub struct Settings {
     /// The search engine (Elasticsearch) is switched on. Off by default: it is a big program.
     #[serde(default)]
     pub search_enabled: bool,
-    /// Elasticsearch major version: "8" or "7" (7.17, for older Magento and plugins).
+    /// Elasticsearch major version: "8" or "7" (7.17, for older Magento and plugins). OpenSearch has its own settings.
     #[serde(default = "search_version")]
     pub search_version: String,
     #[serde(default = "search_port")]
@@ -51,6 +53,13 @@ pub struct Settings {
     /// Memory for the search engine, in megabytes.
     #[serde(default = "search_heap")]
     pub search_heap_mb: u32,
+    /// OpenSearch is switched on. It runs on its own port, next to Elasticsearch.
+    #[serde(default)]
+    pub opensearch_enabled: bool,
+    #[serde(default = "opensearch_port")]
+    pub opensearch_port: u16,
+    #[serde(default = "search_heap")]
+    pub opensearch_heap_mb: u32,
 }
 
 impl Default for Settings {
@@ -67,16 +76,30 @@ impl Default for Settings {
             search_version: search_version(),
             search_port: search_port(),
             search_heap_mb: search_heap(),
+            opensearch_enabled: false,
+            opensearch_port: opensearch_port(),
+            opensearch_heap_mb: search_heap(),
         }
     }
 }
 
 impl Settings {
     pub fn load(paths: &Paths) -> Self {
-        std::fs::read_to_string(paths.settings_file())
+        let mut st: Settings = std::fs::read_to_string(paths.settings_file())
             .ok()
             .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        // An earlier build kept OpenSearch in the Elasticsearch slot ("search_version": "opensearch").
+        // Move it to its own settings so both engines can be set up separately.
+        if st.search_version == "opensearch" {
+            st.opensearch_enabled = st.search_enabled;
+            st.opensearch_port = st.search_port;
+            st.opensearch_heap_mb = st.search_heap_mb;
+            st.search_enabled = false;
+            st.search_port = DEFAULT_SEARCH_PORT;
+            st.search_version = search_version();
+        }
+        st
     }
 
     pub fn save(&self, paths: &Paths) -> Result<()> {

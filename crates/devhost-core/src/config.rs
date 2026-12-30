@@ -35,6 +35,16 @@ pub struct SiteConfig {
     /// Pass the search engine's address to this site (see `devhost search`).
     #[serde(default, skip_serializing_if = "is_false")]
     pub search: bool,
+    /// Which search engine the site uses: "elasticsearch" (default) or "opensearch".
+    #[serde(default = "default_engine", skip_serializing_if = "is_default_engine")]
+    pub search_engine: String,
+}
+
+fn default_engine() -> String {
+    "elasticsearch".to_string()
+}
+fn is_default_engine(s: &String) -> bool {
+    s == "elasticsearch"
 }
 
 fn is_false(b: &bool) -> bool {
@@ -62,6 +72,7 @@ impl SiteConfig {
             database: None,
             aliases: Vec::new(),
             search: false,
+            search_engine: default_engine(),
         }
     }
 

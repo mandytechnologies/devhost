@@ -123,7 +123,7 @@ enum Cmd {
         #[arg(value_parser = ["on", "off", "status"])]
         state: String,
     },
-    /// The search engine (Elasticsearch) for WooCommerce, ElasticPress and Magento
+    /// Search engines (Elasticsearch and OpenSearch) for WooCommerce, ElasticPress and Magento
     Search {
         #[command(subcommand)]
         action: SearchCmd,
@@ -152,15 +152,23 @@ enum DomainCmd {
 
 #[derive(Subcommand)]
 enum SearchCmd {
-    /// Show the search engine's state and which sites use it
+    /// Show both engines and which site uses which
     Status,
-    /// Switch the search engine on (downloads it the first time, about 600 MB)
-    On,
-    /// Switch the search engine off and stop it
-    Off,
-    /// Change version, port or memory
+    /// Switch an engine on (installs it the first time). Default: elasticsearch
+    On {
+        #[arg(default_value = "elasticsearch", value_parser = ["elasticsearch", "opensearch"])]
+        engine: String,
+    },
+    /// Switch an engine off and stop it
+    Off {
+        #[arg(default_value = "elasticsearch", value_parser = ["elasticsearch", "opensearch"])]
+        engine: String,
+    },
+    /// Change an engine's version, port or memory
     Set {
-        /// Search engine: 8 or 7 (Elasticsearch), or opensearch (installed with Homebrew)
+        #[arg(long, default_value = "elasticsearch", value_parser = ["elasticsearch", "opensearch"])]
+        engine: String,
+        /// Elasticsearch only: 8 or 7
         #[arg(long)]
         version: Option<String>,
         #[arg(long)]
@@ -169,11 +177,17 @@ enum SearchCmd {
         #[arg(long)]
         memory: Option<u32>,
     },
-    /// Turn the search engine on or off for one site
+    /// Turn search on or off for one site
     Site {
         name: String,
         #[arg(value_parser = ["on", "off"])]
         state: String,
+    },
+    /// Choose which engine one site uses
+    Engine {
+        name: String,
+        #[arg(value_parser = ["elasticsearch", "opensearch"])]
+        engine: String,
     },
     /// Delete all of one site's indexes (only those starting with the site's prefix)
     Clear { name: String },
@@ -495,39 +509,58 @@ fn run() -> Result<()> {
             match action {
                 SearchCmd::Status => {
                     let v = engine::search_view(&paths);
-                    println!("Search engine: {} ({})", if v.enabled { "on" } else { "off" }, if v.running { "running" } else { "not running" });
-                    println!("Address: {}   {}   Memory: {} MB", v.url, if v.major == "opensearch" { "OpenSearch".to_string() } else { format!("Elasticsearch {}", v.major) }, v.heap_mb);
+                    for e in &v.engines {
+                        let ver = if e.id == "elasticsearch" { format!(" {}", e.major) } else { String::new() };
+                        println!(
+                            "{}{}: {} ({})   {}   Memory: {} MB",
+                            e.name,
+                            ver,
+                            if e.enabled { "on" } else { "off" },
+                            if e.running { "running" } else { "not running" },
+                            e.url,
+                            e.heap_mb
+                        );
+                    }
                     for s in &v.sites {
-                        println!("  {:<24} {:<4} index prefix {}", s.name, if s.on { "on" } else { "off" }, s.prefix);
+                        println!("  {:<24} {:<4} {:<14} index prefix {}", s.name, if s.on { "on" } else { "off" }, s.engine, s.prefix);
                     }
                 }
-                SearchCmd::On => {
-                    engine::set_search_enabled(&paths, &runner, true)?;
-                    println!("✓ Search engine is on at {}", engine::search_view(&paths).url);
-                }
-                SearchCmd::Off => {
-                    engine::set_search_enabled(&paths, &runner, false)?;
-                    println!("✓ Search engine is off");
-                }
-                SearchCmd::Set { version, port, memory } => {
+                SearchCmd::On { engine: eng } => {
+                    engine::set_search_enabled(&paths, &runner, &eng, true)?;
                     let v = engine::search_view(&paths);
+                    let url = v.engines.iter().find(|e| e.id == eng).map(|e| e.url.clone()).unwrap_or_default();
+                    println!("✓ {eng} is on at {url}");
+                }
+                SearchCmd::Off { engine: eng } => {
+                    engine::set_search_enabled(&paths, &runner, &eng, false)?;
+                    println!("✓ {eng} is off");
+                }
+                SearchCmd::Set { engine: eng, version, port, memory } => {
+                    let v = engine::search_view(&paths);
+                    let cur = v.engines.iter().find(|e| e.id == eng).cloned();
+                    let Some(cur) = cur else { anyhow::bail!("unknown engine") };
                     engine::set_search_options(
                         &paths,
                         &runner,
-                        version.as_deref().unwrap_or(&v.major),
-                        port.unwrap_or(v.port),
-                        memory.unwrap_or(v.heap_mb),
+                        &eng,
+                        version.as_deref().unwrap_or(&cur.major),
+                        port.unwrap_or(cur.port),
+                        memory.unwrap_or(cur.heap_mb),
                     )?;
-                    println!("✓ Search settings saved");
+                    println!("✓ {eng} settings saved");
                 }
                 SearchCmd::Site { name, state } => {
                     engine::set_site_search(&paths, &runner, &name, state == "on")?;
                     let p = name.replace('-', "_");
                     if state == "on" {
-                        println!("✓ {name} can now use the search engine. Address and prefix reach PHP as DEVHOST_SEARCH_HOST and DEVHOST_SEARCH_PREFIX ({p}_)");
+                        println!("✓ {name} can now use search. Address and prefix reach PHP as DEVHOST_SEARCH_HOST and DEVHOST_SEARCH_PREFIX ({p}_)");
                     } else {
                         println!("✓ {name} no longer receives the search address");
                     }
+                }
+                SearchCmd::Engine { name, engine: eng } => {
+                    engine::set_site_engine(&paths, &runner, &name, &eng)?;
+                    println!("✓ {name} uses {eng}");
                 }
                 SearchCmd::Clear { name } => println!("{}", engine::clear_site_indexes(&paths, &runner, &name)?),
             }

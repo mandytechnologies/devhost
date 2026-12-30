@@ -276,19 +276,28 @@ async fn search_view() -> Result<engine::SearchView, String> {
 }
 
 #[tauri::command]
-async fn set_search_enabled(on: bool) -> Result<(), String> {
+async fn set_search_enabled(engine: String, on: bool) -> Result<(), String> {
     blocking(move || {
         let _g = lock();
-        engine::set_search_enabled(&Paths::discover()?, &runner(), on)
+        engine::set_search_enabled(&Paths::discover()?, &runner(), &engine, on)
     })
     .await
 }
 
 #[tauri::command]
-async fn set_search_options(version: String, port: u16, heap_mb: u32) -> Result<(), String> {
+async fn set_search_options(engine: String, version: String, port: u16, heap_mb: u32) -> Result<(), String> {
     blocking(move || {
         let _g = lock();
-        engine::set_search_options(&Paths::discover()?, &runner(), &version, port, heap_mb)
+        engine::set_search_options(&Paths::discover()?, &runner(), &engine, &version, port, heap_mb)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn set_site_engine(name: String, engine: String) -> Result<(), String> {
+    blocking(move || {
+        let _g = lock();
+        engine::set_site_engine(&Paths::discover()?, &runner(), &name, &engine)
     })
     .await
 }
@@ -826,6 +835,7 @@ fn main() {
             set_search_enabled,
             set_search_options,
             set_site_search,
+            set_site_engine,
             clear_site_indexes,
             settings,
             apply_ports,

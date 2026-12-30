@@ -21,6 +21,13 @@ pub struct SiteEntry {
     /// The site uses the search engine.
     #[serde(default)]
     pub search: bool,
+    /// "elasticsearch" or "opensearch".
+    #[serde(default = "default_engine")]
+    pub search_engine: String,
+}
+
+fn default_engine() -> String {
+    "elasticsearch".to_string()
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -82,6 +89,7 @@ impl Registry {
                 https: cfg.https,
                 aliases: cfg.aliases.clone(),
                 search: cfg.search,
+                search_engine: cfg.search_engine.clone(),
             },
         );
         Ok(())

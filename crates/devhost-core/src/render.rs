@@ -98,8 +98,7 @@ pub fn search_prefix(cfg: &SiteConfig) -> String {
 }
 
 /// Lines that hand the search engine's address to PHP (as `$_SERVER` / `getenv()` values).
-fn search_env(paths: &Paths, cfg: &SiteConfig) -> String {
-    let port = crate::settings::Settings::load(paths).search_port;
+fn search_env(port: u16, cfg: &SiteConfig) -> String {
     format!(
         "\t<IfModule env_module>\n\
          \t\tSetEnv DEVHOST_SEARCH_HOST http://127.0.0.1:{port}\n\
@@ -145,8 +144,14 @@ pub fn site_block(paths: &Paths, cfg: &SiteConfig, project_root: &Path, http_por
         root = qp(&docroot),
         socket = paths.php_socket(&cfg.php).display(),
     );
-    let body = if cfg.search && crate::settings::Settings::load(paths).search_enabled {
-        format!("{body}{}", search_env(paths, cfg))
+    let st = crate::settings::Settings::load(paths);
+    let (engine_on, engine_port) = if cfg.search_engine == "opensearch" {
+        (st.opensearch_enabled, st.opensearch_port)
+    } else {
+        (st.search_enabled, st.search_port)
+    };
+    let body = if cfg.search && engine_on {
+        format!("{body}{}", search_env(engine_port, cfg))
     } else {
         body
     };
@@ -307,6 +312,39 @@ mod tests {
         assert!(on.contains("SetEnv DEVHOST_SEARCH_PREFIX my_shop_"));
         cfg.search = false;
         assert!(!site_block(&paths, &cfg, Path::new("/x"), 80, 443).contains("DEVHOST_SEARCH"));
+    }
+
+    #[test]
+    fn a_site_gets_the_address_of_the_engine_it_picked() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path().to_path_buf());
+        let mut cfg = SiteConfig::new("my-shop", "my-shop.local", "8.3");
+        cfg.search = true;
+        cfg.search_engine = "opensearch".into();
+        let mut st = crate::settings::Settings::default();
+        st.search_enabled = true; // Elasticsearch on, OpenSearch still off
+        st.save(&paths).unwrap();
+        assert!(!site_block(&paths, &cfg, Path::new("/x"), 80, 443).contains("DEVHOST_SEARCH"));
+        st.opensearch_enabled = true;
+        st.save(&paths).unwrap();
+        let on = site_block(&paths, &cfg, Path::new("/x"), 80, 443);
+        assert!(on.contains("SetEnv DEVHOST_SEARCH_HOST http://127.0.0.1:9201"));
+        cfg.search_engine = "elasticsearch".into();
+        assert!(site_block(&paths, &cfg, Path::new("/x"), 80, 443).contains("http://127.0.0.1:9200"));
+    }
+
+    #[test]
+    fn an_older_opensearch_choice_moves_to_its_own_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path().to_path_buf());
+        let mut st = crate::settings::Settings::default();
+        st.search_version = "opensearch".into();
+        st.search_enabled = true;
+        st.search_port = 9300;
+        st.save(&paths).unwrap();
+        let got = crate::settings::Settings::load(&paths);
+        assert!(got.opensearch_enabled && !got.search_enabled);
+        assert_eq!((got.opensearch_port, got.search_port, got.search_version.as_str()), (9300, 9200, "8"));
     }
 
     #[test]

@@ -191,6 +191,15 @@ impl Paths {
     pub fn search_data(&self) -> PathBuf {
         self.search_dir().join("data")
     }
+    pub fn opensearch_dir(&self) -> PathBuf {
+        self.home.join("opensearch")
+    }
+    pub fn opensearch_data(&self) -> PathBuf {
+        self.opensearch_dir().join("data")
+    }
+    pub fn opensearch_conf(&self) -> PathBuf {
+        self.opensearch_dir().join("config")
+    }
     pub fn search_conf(&self) -> PathBuf {
         self.search_dir().join("config")
     }

@@ -28,6 +28,9 @@ pub struct Services {
     pub search: bool,
     /// The search engine is switched on (it can be running or not).
     pub search_enabled: bool,
+    pub opensearch: bool,
+    /// OpenSearch is switched on (it can be running or not).
+    pub opensearch_enabled: bool,
     /// Every program DevHost needs has been downloaded.
     pub ready: bool,
 }
@@ -50,10 +53,10 @@ pub fn tray_state(s: &Services, wants_php: bool, db_wanted: bool, had_error: boo
     if had_error {
         return TrayState::Error;
     }
-    if !(s.web || s.php || s.db || s.mail || s.search) {
+    if !(s.web || s.php || s.db || s.mail || s.search || s.opensearch) {
         return TrayState::Off;
     }
-    let all = s.web && (!wants_php || s.php) && (!db_wanted || s.db) && (!s.mail_enabled || s.mail) && (!s.search_enabled || s.search);
+    let all = s.web && (!wants_php || s.php) && (!db_wanted || s.db) && (!s.mail_enabled || s.mail) && (!s.search_enabled || s.search) && (!s.opensearch_enabled || s.opensearch);
     if all { TrayState::Ok } else { TrayState::Warning }
 }
 
@@ -89,6 +92,8 @@ pub fn services(paths: &Paths) -> Services {
         mail_enabled: engine::mail_enabled(paths),
         search: proc::is_running(paths, "search"),
         search_enabled: engine::search_enabled(paths),
+        opensearch: proc::is_running(paths, "opensearch"),
+        opensearch_enabled: engine::opensearch_enabled(paths),
         ready: engine::is_ready(paths),
     }
 }

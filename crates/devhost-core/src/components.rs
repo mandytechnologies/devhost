@@ -21,6 +21,8 @@ pub enum Component {
     WpCli,
     /// Elasticsearch (the version comes from DevHost's settings).
     Search,
+    /// OpenSearch, installed with Homebrew.
+    OpenSearch,
     /// PHP, by minor version such as "8.3" (both php-fpm and the php command).
     Php(String),
 }
@@ -32,6 +34,7 @@ impl Component {
             Component::Mysql => "mysql".into(),
             Component::WpCli => "wp-cli".into(),
             Component::Search => "search".into(),
+            Component::OpenSearch => "opensearch".into(),
             Component::Php(v) => format!("php-{v}"),
         }
     }
@@ -43,6 +46,7 @@ impl Component {
             "mysql" => Some(Component::Mysql),
             "wp-cli" => Some(Component::WpCli),
             "search" => Some(Component::Search),
+            "opensearch" => Some(Component::OpenSearch),
             _ => id
                 .strip_prefix("php-")
                 .filter(|v| crate::config::SUPPORTED_PHP.contains(v))
@@ -55,7 +59,8 @@ impl Component {
             Component::Mailpit => "Mail catcher (Mailpit)".into(),
             Component::Mysql => "Database (MySQL 8.4)".into(),
             Component::WpCli => "WP-CLI".into(),
-            Component::Search => "Search engine".into(),
+            Component::Search => "Elasticsearch".into(),
+            Component::OpenSearch => "OpenSearch".into(),
             Component::Php(v) => format!("PHP {v}"),
         }
     }
@@ -72,6 +77,7 @@ impl Component {
             Component::Mysql => d.join("bin/mysqld"),
             Component::WpCli => d.join("wp-cli.phar"),
             Component::Search => d.join("bin/elasticsearch"),
+            Component::OpenSearch => d.join("bin/opensearch"),
             Component::Php(_) => d.join("php-fpm"),
         }
     }
@@ -98,6 +104,7 @@ impl Component {
             Component::Mysql => "about 250 MB",
             Component::WpCli => "7 MB",
             Component::Search => "about 600 MB",
+            Component::OpenSearch => "about 300 MB",
             Component::Php(_) => "30 MB",
         }
     }
@@ -118,6 +125,13 @@ pub fn mysql_bin(paths: &Paths, name: &str) -> PathBuf {
 }
 pub fn search_bin(paths: &Paths, name: &str) -> PathBuf {
     Component::Search.dir(paths).join("bin").join(name)
+}
+/// The Java folder inside the OpenSearch component (macOS Java keeps its files in Contents/Home).
+pub fn opensearch_java_home(component_dir: &Path) -> PathBuf {
+    component_dir.join("jdk/Contents/Home")
+}
+pub fn opensearch_bin(paths: &Paths, name: &str) -> PathBuf {
+    Component::OpenSearch.dir(paths).join("bin").join(name)
 }
 pub fn wpcli_phar(paths: &Paths) -> PathBuf {
     Component::WpCli.main_binary(paths)
@@ -164,6 +178,19 @@ pub fn status(paths: &Paths, php_versions: &[&str]) -> Vec<ComponentStatus> {
 pub struct Progress {
     pub label: String,
     pub bytes: u64,
+    /// 0 when the size is not known.
+    pub total: u64,
+    /// 0 to 100, when known.
+    pub percent: Option<u8>,
+    /// What is happening now, such as "Downloading openjdk".
+    pub stage: String,
+}
+
+impl Progress {
+    fn download(label: &str, bytes: u64, total: u64) -> Progress {
+        let percent = (total > 0).then(|| ((bytes.saturating_mul(100)) / total).min(100) as u8);
+        Progress { label: label.to_string(), bytes, total, percent, stage: String::new() }
+    }
 }
 
 static PROGRESS: Mutex<Option<Progress>> = Mutex::new(None);
@@ -254,6 +281,25 @@ pub fn mysql_candidates(p: Platform) -> Vec<String> {
     out
 }
 
+/// Download links to try for OpenSearch 2.19 (the line Magento 2.4.8 supports), newest first.
+/// OpenSearch has no Mac build. DevHost uses the "min" Linux download, which holds only Java code
+/// and no plugins that need Linux, and runs it with a Mac Java (see `java_for_opensearch_url`).
+pub fn opensearch_candidates(p: Platform) -> Vec<String> {
+    let arch = if p.arm { "arm64" } else { "x64" };
+    (0..=15)
+        .rev()
+        .map(|patch| {
+            format!("https://artifacts.opensearch.org/releases/core/opensearch/2.19.{patch}/opensearch-min-2.19.{patch}-linux-{arch}.tar.gz")
+        })
+        .collect()
+}
+
+/// A Java 21 for the Mac (Temurin), which OpenSearch 2.19 runs on.
+pub fn java_for_opensearch_url(p: Platform) -> String {
+    let arch = if p.arm { "aarch64" } else { "x64" };
+    format!("https://api.adoptium.net/v3/binary/latest/21/ga/mac/{arch}/jdk/hotspot/normal/eclipse")
+}
+
 /// Download links to try for Elasticsearch, newest first. `major` is "8" or "7".
 pub fn search_candidates(p: Platform, major: &str) -> Vec<String> {
     let arch = if p.arm { "aarch64" } else { "x86_64" };
@@ -264,40 +310,6 @@ pub fn search_candidates(p: Platform, major: &str) -> Vec<String> {
             format!("https://artifacts.elastic.co/downloads/elasticsearch/elasticsearch-{line}.{patch}-darwin-{arch}.tar.gz")
         })
         .collect()
-}
-
-/// OpenSearch has no official Mac download, so DevHost installs it with Homebrew and puts
-/// two small launcher scripts in its own folder. The rest of DevHost then treats it like the
-/// other search engine. Returns the installed version.
-fn install_opensearch(r: &Runner, staging: &Path) -> Result<String> {
-    if !r.has("brew", "--version") {
-        bail!("OpenSearch is installed with Homebrew, and Homebrew was not found. Install it from https://brew.sh, or choose Elasticsearch");
-    }
-    println!("Installing OpenSearch with Homebrew (this can take a few minutes)...");
-    r.run("brew", &["install", "opensearch"])?;
-    if r.dry_run {
-        return Ok("opensearch".into());
-    }
-    let prefix = PathBuf::from(r.output("brew", &["--prefix", "opensearch"])?.trim());
-    let home = prefix.join("libexec");
-    if !home.join("bin/opensearch").exists() {
-        bail!("OpenSearch was installed, but its program was not found in {}", home.display());
-    }
-    let bin = staging.join("bin");
-    fs::create_dir_all(&bin)?;
-    for (name, real) in [("elasticsearch", "opensearch"), ("elasticsearch-plugin", "opensearch-plugin")] {
-        let script = format!(
-            "#!/bin/bash\nexport OPENSEARCH_HOME=\"{h}\"\nexport OPENSEARCH_PATH_CONF=\"${{ES_PATH_CONF:-{h}/config}}\"\nexec \"{h}/bin/{real}\" \"$@\"\n",
-            h = home.display()
-        );
-        let path = bin.join(name);
-        fs::write(&path, script)?;
-        make_executable(&path)?;
-    }
-    #[cfg(unix)]
-    let _ = std::os::unix::fs::symlink(home.join("config"), staging.join("config"));
-    let listed = r.output("brew", &["list", "--versions", "opensearch"]).unwrap_or_default();
-    Ok(listed.split_whitespace().last().unwrap_or("opensearch").to_string())
 }
 
 // ---------- downloading ----------
@@ -325,6 +337,25 @@ fn curl_text(url: &str) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// The size of a download in bytes, from its headers. 0 when the server does not say.
+fn content_length(url: &str) -> u64 {
+    let out = Command::new("curl")
+        .args(["-sIL", "--max-time", "15", url])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+    let Ok(out) = out else { return 0 };
+    let text = String::from_utf8_lossy(&out.stdout);
+    // After redirects there is one header block per hop: the last one with a length is the file.
+    text.lines()
+        .filter_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<u64>().ok()).flatten()
+        })
+        .last()
+        .unwrap_or(0)
+}
+
 /// Download `url` to `dest`, reporting progress while curl runs.
 fn download(r: &Runner, label: &str, url: &str, dest: &Path) -> Result<()> {
     let part = dest.with_extension("part");
@@ -336,7 +367,8 @@ fn download(r: &Runner, label: &str, url: &str, dest: &Path) -> Result<()> {
         fs::create_dir_all(dir)?;
     }
     let _ = fs::remove_file(&part);
-    set_progress(Some(Progress { label: label.to_string(), bytes: 0 }));
+    let total = content_length(url);
+    set_progress(Some(Progress::download(label, 0, total)));
     let child = Command::new("curl")
         .args(["-fL", "--retry", "3", "--connect-timeout", "20", "-sS", "-o"])
         .arg(&part)
@@ -352,7 +384,7 @@ fn download(r: &Runner, label: &str, url: &str, dest: &Path) -> Result<()> {
     let monitor = thread::spawn(move || {
         while !flag.load(std::sync::atomic::Ordering::Relaxed) {
             let bytes = fs::metadata(&part_clone).map(|m| m.len()).unwrap_or(0);
-            set_progress(Some(Progress { label: label_owned.clone(), bytes }));
+            set_progress(Some(Progress::download(&label_owned, bytes, total)));
             thread::sleep(Duration::from_millis(400));
         }
     });
@@ -461,11 +493,48 @@ pub fn install(paths: &Paths, r: &Runner, c: &Component) -> Result<()> {
             }
             found.split('-').nth(1).unwrap_or("").to_string()
         }
+        Component::OpenSearch => {
+            let archive = dl.join("opensearch.tar.gz");
+            let mut chosen: Option<String> = None;
+            if r.dry_run {
+                chosen = Some(opensearch_candidates(p).remove(0));
+            } else {
+                println!("Looking for the newest OpenSearch 2.19 download...");
+                for url in opensearch_candidates(p) {
+                    if curl_ok(&url, true) {
+                        chosen = Some(url);
+                        break;
+                    }
+                }
+            }
+            let url = chosen.context("could not find an OpenSearch download on artifacts.opensearch.org. Check your internet connection")?;
+            download(r, "OpenSearch", &url, &archive)?;
+            extract(r, &archive, &staging, 1)?;
+            // The Java that comes inside is for Linux: replace it with one for this Mac.
+            let jdk = staging.join("jdk");
+            let _ = fs::remove_dir_all(&jdk);
+            let jdk_archive = dl.join("java.tar.gz");
+            download(r, "Java for OpenSearch", &java_for_opensearch_url(p), &jdk_archive)?;
+            extract(r, &jdk_archive, &jdk, 1)?;
+            if !r.dry_run {
+                let _ = fs::remove_file(&archive);
+                let _ = fs::remove_file(&jdk_archive);
+                if !staging.join("bin/opensearch").exists() {
+                    bail!("the OpenSearch download did not contain bin/opensearch");
+                }
+                if !opensearch_java_home(&staging).join("bin/java").exists() {
+                    bail!("the Java download did not contain bin/java");
+                }
+                make_executable(&staging.join("bin/opensearch"))?;
+                let _ = make_executable(&staging.join("bin/opensearch-plugin"));
+                let _ = make_executable(&staging.join("bin/opensearch-env"));
+            }
+            let name = url.rsplit('/').next().unwrap_or("2.19").trim_end_matches(".tar.gz").trim_start_matches("opensearch-min-");
+            name.split("-linux").next().unwrap_or(name).to_string()
+        }
         Component::Search => {
             let major = crate::settings::Settings::load(paths).search_version;
-            if major == "opensearch" {
-                install_opensearch(r, &staging)?
-            } else {
+            {
             let archive = dl.join("elasticsearch.tar.gz");
             let mut chosen: Option<String> = None;
             if r.dry_run {
@@ -580,6 +649,22 @@ mod tests {
         let c = mysql_candidates(MAC_X64);
         assert!(c[0].contains("mysql-8.4.25-macos15-x86_64.tar.gz"));
         assert!(c.iter().any(|u| u.contains("/archives/mysql-8.4/")));
+    }
+
+    #[test]
+    fn progress_percent_comes_from_the_download_size() {
+        let p = Progress::download("x", 50, 200);
+        assert_eq!(p.percent, Some(25));
+        assert_eq!(Progress::download("x", 5, 0).percent, None);
+    }
+
+    #[test]
+    fn opensearch_links_follow_chip() {
+        let a = opensearch_candidates(MAC_X64);
+        assert!(a[0].ends_with("opensearch-min-2.19.15-linux-x64.tar.gz"));
+        assert!(opensearch_candidates(MAC_ARM)[0].ends_with("linux-arm64.tar.gz"));
+        assert!(java_for_opensearch_url(MAC_X64).contains("/mac/x64/jdk/"));
+        assert!(java_for_opensearch_url(MAC_ARM).contains("/mac/aarch64/jdk/"));
     }
 
     #[test]

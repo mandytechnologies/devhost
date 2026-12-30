@@ -130,13 +130,13 @@ pub fn stop(r: &Runner, paths: &Paths, name: &str) -> Result<()> {
     let Some((pid, prog)) = read_pid_file(paths, name) else { return Ok(()) };
     if alive(pid) && is_ours(pid, &prog) {
         // The search engine is started through a shell script: stop the whole group so Java gets the signal.
-        let target = if name == "search" { -pid } else { pid };
+        let target = if name == "search" || name == "opensearch" { -pid } else { pid };
         // SAFETY: plain signal to a process we started.
         unsafe { libc::kill(target, libc::SIGTERM) };
         // A database needs time to write everything to disk. Never force it early.
         let secs = match name {
             "mysql" => 90,
-            "search" => 30,
+            "search" | "opensearch" => 30,
             _ => 8,
         };
         let deadline = Instant::now() + Duration::from_secs(secs);

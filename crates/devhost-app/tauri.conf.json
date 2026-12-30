@@ -1,6 +1,6 @@
 {
   "productName": "DevHost",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "identifier": "com.devhost.app",
   "build": {
     "frontendDist": "./ui"

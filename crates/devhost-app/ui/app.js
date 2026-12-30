@@ -186,19 +186,20 @@ async function loadSettings() {
 }
 
 // ---------- import from MAMP Pro ----------
-S.mamp = { busy: '', lines: null, error: '', conf: null, added: 0 };
+S.mamp = { busy: '', lines: null, error: '', conf: null, added: 0, skip: new Set() };
 
 async function mampRun(apply) {
   const m = S.mamp;
   if (m.busy) return;
-  const pending = apply ? (m.lines || []).filter((l) => l.changes).length : 0;
+  const pending = apply ? (m.lines || []).filter((l) => l.changes && !m.skip.has(l.domain)).length : 0;
   m.busy = apply ? 'Adding sites…' : 'Reading MAMP Pro…';
   m.error = '';
   m.added = 0;
   render();
   try {
-    m.lines = await invoke('import_mamp', { apply, conf: m.conf });
+    m.lines = await invoke('import_mamp', { apply, conf: m.conf, skip: apply ? [...m.skip] : [] });
     if (apply) {
+      m.skip.clear();
       m.added = m.lines.filter((l) => l.changes).length;
       toast(m.added ? `${m.added} site(s) imported` : 'Nothing was imported', m.added < pending);
     }
@@ -218,24 +219,58 @@ async function mampChooseFolder() {
   } catch (e) { toast(String(e), true); }
 }
 
+// One row of an import list. A row that will be imported is highlighted and can be skipped.
+function mampRow({ title, sub, mono, status, ok, ready, skipped, kind, locked }) {
+  const state = skipped ? ' skipped' : ready ? ' ready' : '';
+  const note = skipped ? 'skipped' : status;
+  return `<div class="line improw${state}"><div class="grow"><div class="t">${esc(title)}</div><div class="s${mono ? ' mono' : ''}">${esc(sub)}</div></div>
+    <div class="imp${ok ? '' : ' bad'}">${esc(note)}</div>
+    ${ready || skipped ? `<button class="btn ghost sm" data-mampskip="${kind}" data-key="${esc(title)}" aria-label="${skipped ? 'Include' : 'Skip'} ${esc(title)}" ${locked ? 'disabled' : ''}>${skipped ? 'Include' : 'Skip'}</button>` : ''}</div>`;
+}
+
+function mampToggleSkip(kind, key) {
+  const set = kind === 'db' ? S.mampDb.skip : S.mamp.skip;
+  if (!set.delete(key)) set.add(key);
+  render();
+}
+
+// "Skip all" and "Include all" above a list. Shown when there are at least two rows to choose from.
+function mampAll(kind, keys, locked) {
+  if (keys.length < 2) return '';
+  const set = kind === 'db' ? S.mampDb.skip : S.mamp.skip;
+  const skipped = keys.filter((k) => set.has(k)).length;
+  const button = (all, label, off) => `<button class="btn ghost sm" data-mampall="${all}" data-kind="${kind}" ${off || locked ? 'disabled' : ''}>${label}</button>`;
+  return `<div class="impall"><span>${keys.length - skipped} of ${keys.length} selected</span>${button('include', 'Include all', !skipped)}${button('skip', 'Skip all', skipped === keys.length)}</div>`;
+}
+
+function mampSkipAll(kind, skip) {
+  const set = kind === 'db' ? S.mampDb.skip : S.mamp.skip;
+  const rows = kind === 'db' ? S.mampDb.list : S.mamp.lines;
+  set.clear();
+  if (skip) (rows || []).filter((r) => r.changes).forEach((r) => set.add(kind === 'db' ? r.name : r.domain));
+  render();
+}
+
 function mampSection() {
   const m = S.mamp;
   const lines = m.lines || [];
-  const count = lines.filter((l) => l.changes).length;
   const done = m.lines && m.added > 0;
-  const rows = lines.map((l) => `<div class="line"><div class="grow"><div class="t">${esc(l.domain)}</div><div class="s mono">${esc(l.folder)}</div></div>
-      <div class="imp${l.ok ? '' : ' bad'}">PHP ${esc(l.php)} · ${esc(l.status)}</div></div>`).join('');
+  // A skipped row comes back from the app as "no change", so look at the skip list too.
+  const count = lines.filter((l) => l.changes && !m.skip.has(l.domain)).length;
+  const rows = lines.map((l) => mampRow({ title: l.domain, sub: l.folder, mono: true, status: `PHP ${l.php} · ${l.status}`, ok: l.ok,
+    ready: !done && l.changes, skipped: !done && m.skip.has(l.domain), kind: 'site', locked: !!m.busy })).join('');
   return `<div class="sec">Move from MAMP Pro</div>
     <div class="line"><div class="grow"><div class="t">Import from MAMP Pro</div><div class="s">Bring your sites, folders, PHP versions and aliases into DevHost. You see the list before anything is added. MAMP Pro is not changed.</div></div>
       <button class="btn" data-mamp="preview" ${m.busy ? 'disabled' : ''}>${m.busy ? esc(m.busy) : m.lines ? 'Read again' : 'Import from MAMP'}</button></div>
     ${m.error ? `<div class="card" role="alert"><p>${esc(m.error)}</p><div class="stack" style="margin-top:10px"><button class="btn sm" data-mamp="folder">Choose MAMP Pro's conf folder</button></div></div>` : ''}
+    ${done ? '' : mampAll('site', lines.filter((l) => l.changes).map((l) => l.domain), !!m.busy)}
     ${rows}
     ${m.lines && !done && count ? `<div class="stack" style="margin-top:10px"><button class="btn" data-mamp="apply" ${m.busy ? 'disabled' : ''}>Add ${count} site${count === 1 ? '' : 's'}</button></div>` : ''}
-    ${m.lines && !done && !count ? '<div class="card"><p>There is nothing new to add.</p></div>' : ''}
+    ${m.lines && !done && !count ? `<div class="card"><p>${m.skip.size ? 'Every new site is skipped.' : 'There is nothing new to add.'}</p></div>` : ''}
     ${done ? '<div class="card" role="status"><p>Done. Quit MAMP Pro, then press <b>Start services</b> on the Sites page. To copy the database contents, use <b>Import databases from MAMP</b> below.</p></div>' : ''}`;
 }
 
-S.mampDb = { busy: '', list: null, error: '', pass: 'root' };
+S.mampDb = { busy: '', list: null, error: '', pass: 'root', skip: new Set() };
 
 async function mampDbFind() {
   const m = S.mampDb;
@@ -252,7 +287,7 @@ async function mampDbFind() {
 async function mampDbCopy() {
   const m = S.mampDb;
   if (m.busy) return;
-  const todo = (m.list || []).filter((d) => d.changes);
+  const todo = (m.list || []).filter((d) => d.changes && !m.skip.has(d.name));
   let copied = 0;
   for (const [i, d] of todo.entries()) {
     m.busy = `Copying ${i + 1} of ${todo.length}: ${d.name}…`;
@@ -276,17 +311,19 @@ async function mampDbCopy() {
 function mampDbSection() {
   const m = S.mampDb;
   const list = m.list || [];
-  const count = list.filter((d) => d.changes).length;
-  const rows = list.map((d) => `<div class="line"><div class="grow"><div class="t">${esc(d.name)}</div><div class="s">${d.tables} tables · ${d.mb} MB</div></div>
-      <div class="imp${d.ok ? '' : ' bad'}">${esc(d.status)}</div></div>`).join('');
+  const count = list.filter((d) => d.changes && !m.skip.has(d.name)).length;
+  const skippedAll = !count && list.some((d) => d.changes);
+  const rows = list.map((d) => mampRow({ title: d.name, sub: `${d.tables} tables · ${d.mb} MB`, status: d.status, ok: d.ok,
+    ready: d.changes, skipped: d.changes && m.skip.has(d.name), kind: 'db', locked: !!m.busy })).join('');
   return `<div class="line"><div class="grow"><div class="t">Import databases from MAMP</div><div class="s">Copies the tables and content. Start MySQL in MAMP, and press Start services in DevHost first. Databases that already have tables in DevHost are left as they are.</div></div>
       <label class="s" for="mamp-pass">MAMP password</label><input id="mamp-pass" type="password" value="${esc(m.pass)}" style="width:110px" ${m.busy ? 'disabled' : ''}>
       <button class="btn" data-mamp="dbfind" ${m.busy ? 'disabled' : ''}>${m.list ? 'Read again' : 'Find databases'}</button></div>
     ${m.busy ? `<div class="card" role="status"><div class="t" style="font-weight:600">${esc(m.busy)}</div><div class="bar ind" aria-hidden="true"><span></span></div></div>` : ''}
     ${m.error ? `<div class="card" role="alert"><p>${esc(m.error)}</p></div>` : ''}
+    ${mampAll('db', list.filter((d) => d.changes).map((d) => d.name), !!m.busy)}
     ${rows}
     ${count && !m.busy ? `<div class="stack" style="margin-top:10px"><button class="btn" data-mamp="dbcopy">Copy ${count} database${count === 1 ? '' : 's'}</button></div>` : ''}
-    ${m.list && !count && !m.busy ? '<div class="card"><p>There is nothing left to copy.</p></div>' : ''}`;
+    ${m.list && !count && !m.busy ? `<div class="card"><p>${skippedAll ? 'Every remaining database is skipped.' : 'There is nothing left to copy.'}</p></div>` : ''}`;
 }
 
 document.addEventListener('input', (e) => { if (e.target.id === 'mamp-pass') S.mampDb.pass = e.target.value; });
@@ -954,6 +991,10 @@ function onDocClick(e) {
   if (themePick) return setTheme(themePick);
   const appset = get('data-appset');
   if (appset) return toggleSetting(appset);
+  const skipAll = get('data-mampall');
+  if (skipAll) return mampSkipAll(get('data-kind'), skipAll === 'skip');
+  const skipKind = get('data-mampskip');
+  if (skipKind) return mampToggleSkip(skipKind, get('data-key'));
   const mamp = get('data-mamp');
   if (mamp) {
     if (mamp === 'dbfind') return mampDbFind();

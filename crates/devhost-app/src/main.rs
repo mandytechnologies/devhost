@@ -77,11 +77,11 @@ async fn choose_folder() -> Result<Option<String>, String> {
 
 /// Preview (apply = false) or add (apply = true) the sites found in MAMP Pro.
 #[tauri::command]
-async fn import_mamp(apply: bool, conf: Option<String>) -> Result<Vec<devhost_core::mamp::ImportLine>, String> {
+async fn import_mamp(apply: bool, conf: Option<String>, skip: Vec<String>) -> Result<Vec<devhost_core::mamp::ImportLine>, String> {
     blocking(move || {
         let _g = lock();
         let conf = conf.unwrap_or_else(|| devhost_core::mamp::DEFAULT_CONF_DIR.to_string());
-        devhost_core::mamp::import(&Paths::discover()?, &runner(), std::path::Path::new(&conf), apply)
+        devhost_core::mamp::import(&Paths::discover()?, &runner(), std::path::Path::new(&conf), apply, &skip)
     })
     .await
 }

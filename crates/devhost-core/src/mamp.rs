@@ -119,7 +119,8 @@ pub struct ImportLine {
 
 /// Look at MAMP Pro's hosts and (when `apply`) add each one to DevHost.
 /// Nothing is started, MAMP is not changed, and sites that already exist are left alone.
-pub fn import(paths: &Paths, r: &Runner, conf_dir: &Path, apply: bool) -> Result<Vec<ImportLine>> {
+/// Domains listed in `skip` are not touched.
+pub fn import(paths: &Paths, r: &Runner, conf_dir: &Path, apply: bool, skip: &[String]) -> Result<Vec<ImportLine>> {
     let file = conf_dir.join("httpd-ssl.conf");
     let text = fs::read_to_string(&file)
         .with_context(|| format!("could not read {}. Is MAMP Pro installed?", file.display()))?;
@@ -141,6 +142,11 @@ pub fn import(paths: &Paths, r: &Runner, conf_dir: &Path, apply: bool) -> Result
             ok: true,
             changes: false,
         };
+        if skip.contains(&h.domain) {
+            line.status = "skipped by you".into();
+            lines.push(line);
+            continue;
+        }
         if !h.folder.is_dir() {
             line.status = "skipped: folder not found".into();
             line.ok = false;

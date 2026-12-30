@@ -303,7 +303,7 @@ fn run() -> Result<()> {
         }
 
         Cmd::ImportMamp { conf, apply } => {
-            let lines = devhost_core::mamp::import(&paths, &runner, std::path::Path::new(&conf), apply)?;
+            let lines = devhost_core::mamp::import(&paths, &runner, std::path::Path::new(&conf), apply, &[])?;
             for l in &lines {
                 let db = l.database.as_deref().map(|d| format!("  db {d}")).unwrap_or_default();
                 println!("{} {:<32} PHP {}  {}{}", if l.ok { "✓" } else { "✗" }, l.domain, l.php, l.status, db);

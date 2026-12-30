@@ -210,3 +210,8 @@ label.line input[type=checkbox]{width:16px;height:16px;accent-color:var(--accent
 [data-theme="dark"] .engsel{background:#2A2926;border-color:#4A4843;color:var(--ink)}
 .imp { font-size: 12px; color: var(--soft); text-align: right; max-width: 45%; }
 .imp.bad { color: #d64545; }
+.line.improw.ready, [data-theme="dark"] .line.improw.ready { background: var(--green-bg); border-color: var(--dot); box-shadow: inset 4px 0 0 var(--dot); }
+.line.improw.ready .imp { color: var(--green); font-weight: 600; }
+.line.improw.skipped .grow, .line.improw.skipped .imp { opacity: .55; }
+.impall { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
+.impall span { margin-right: auto; font-size: 12.5px; color: var(--soft); }

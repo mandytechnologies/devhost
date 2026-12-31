@@ -104,3 +104,68 @@ impl Db {
         self.data(paths).join("auto.cnf").exists()
     }
 }
+
+/// MySQL 5.7 does not know the collations that 8.x uses by default. Write a copy of a dump
+/// with names 5.7 understands. Rows (`INSERT` lines) are copied byte for byte: changing text
+/// inside them would damage content such as PHP serialised data.
+pub fn dump_for_57(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    use std::io::{BufRead, Write};
+    let mut input = std::io::BufReader::new(std::fs::File::open(from)?);
+    let mut output = std::io::BufWriter::new(std::fs::File::create(to)?);
+    let mut line = Vec::new();
+    while input.read_until(b'\n', &mut line)? > 0 {
+        match std::str::from_utf8(&line) {
+            Ok(text) if !text.starts_with("INSERT ") && !text.starts_with("REPLACE ") => output.write_all(names_for_57(text).as_bytes())?,
+            _ => output.write_all(&line)?,
+        }
+        line.clear();
+    }
+    output.flush()
+}
+
+fn names_for_57(line: &str) -> String {
+    if !line.contains("_0900_") && !line.contains("utf8mb3_") {
+        return line.to_string();
+    }
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut out = String::new();
+    let mut rest = line;
+    while let Some(start) = rest.find(word) {
+        out.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let end = rest.find(|c| !word(c)).unwrap_or(rest.len());
+        let name = &rest[..end];
+        if name.starts_with("utf8mb4_") && name.contains("_0900_") {
+            // Case-sensitive and binary ones stay exact; the others stay case-insensitive.
+            out.push_str(if name.ends_with("_cs") || name.ends_with("_bin") { "utf8mb4_bin" } else { "utf8mb4_unicode_520_ci" });
+        } else if let Some(tail) = name.strip_prefix("utf8mb3_") {
+            out.push_str("utf8_");
+            out.push_str(tail);
+        } else {
+            out.push_str(name);
+        }
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+#[cfg(test)]
+mod dump_tests {
+    #[test]
+    fn a_dump_from_8_is_readable_by_5_7() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (from, to) = (tmp.path().join("a.sql"), tmp.path().join("b.sql"));
+        let row = b"INSERT INTO `t` VALUES ('s:18:\"utf8mb4_0900_ai_ci\";', '\xff\x00');\n".to_vec();
+        let mut dump = b"  `a` varchar(9) COLLATE utf8mb4_0900_ai_ci,\n  `b` text CHARACTER SET utf8mb3 COLLATE utf8mb3_general_ci,\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_sv_0900_as_cs;\n".to_vec();
+        dump.extend_from_slice(&row);
+        std::fs::write(&from, &dump).unwrap();
+        super::dump_for_57(&from, &to).unwrap();
+        let got = std::fs::read(&to).unwrap();
+        assert!(got.ends_with(&row), "rows must not change");
+        let head = String::from_utf8_lossy(&got[..got.len() - row.len()]).into_owned();
+        assert!(head.contains("COLLATE utf8mb4_unicode_520_ci,"), "{head}");
+        assert!(head.contains("CHARACTER SET utf8mb3 COLLATE utf8_general_ci,"), "{head}");
+        assert!(head.contains("COLLATE=utf8mb4_bin;"), "{head}");
+    }
+}

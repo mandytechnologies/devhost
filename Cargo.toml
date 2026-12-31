@@ -5,7 +5,7 @@ members = ["crates/devhost-core", "crates/devhost-cli", "crates/devhost-app"]
 default-members = ["crates/devhost-core", "crates/devhost-cli"]
 
 [workspace.package]
-version = "0.2.6"
+version = "0.2.7"
 edition = "2021"
 license = "MIT"
 

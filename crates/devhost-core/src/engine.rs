@@ -1354,8 +1354,22 @@ pub fn db_import_to(paths: &Paths, r: &Runner, v: Db, db: &str, file: &Path) -> 
     components::ensure(paths, r, &[v.component()])?;
     ensure_db(paths, r, v)?;
     mysql_exec(paths, r, v, &create_database_sql(db), true)?;
-    let args = client_args(paths, v, true, &[db]);
-    r.run_sql_file(&s(&v.bin(paths, "mysql")), &refs(&args), file)
+    load_dump(paths, r, v, db, &client_args(paths, v, true, &[db]), file)
+}
+
+/// Feed a dump to a server, converted first when the server is 5.7. The file is not changed.
+fn load_dump(paths: &Paths, r: &Runner, v: Db, db: &str, args: &[String], file: &Path) -> Result<()> {
+    let program = s(&v.bin(paths, "mysql"));
+    if v != Db::V57 || r.dry_run {
+        return r.run_sql_file(&program, &refs(args), file);
+    }
+    let folder = paths.home.join("backups");
+    fs::create_dir_all(&folder)?;
+    let copy = folder.join(format!("{db}-for-mysql-5.7.sql"));
+    crate::mysql::dump_for_57(file, &copy).with_context(|| format!("could not prepare {} for MySQL 5.7", file.display()))?;
+    let result = r.run_sql_file(&program, &refs(args), &copy);
+    let _ = fs::remove_file(&copy);
+    result
 }
 
 pub fn db_export_from(paths: &Paths, r: &Runner, v: Db, db: &str, file: &Path) -> Result<()> {
@@ -1519,7 +1533,7 @@ fn copy_between(paths: &Paths, r: &Runner, from: Db, to: Db, db: &str) -> Result
         .with_context(|| format!("could not export {db} from MySQL {}", from.id()))?;
     mysql_exec(paths, r, to, &create, true)?;
     let load = client_args(paths, to, true, &["--default-character-set=utf8mb4", db]);
-    if let Err(e) = r.run_sql_file(&s(&to.bin(paths, "mysql")), &refs(&load), &file) {
+    if let Err(e) = load_dump(paths, r, to, db, &load, &file) {
         // Only the half-made copy is removed: the target had no tables before.
         let _ = mysql_exec(paths, r, to, &format!("DROP DATABASE `{db}`"), true);
         bail!("{db} could not be copied to MySQL {}, so the site stays on {}. {e:#}", to.id(), from.id());

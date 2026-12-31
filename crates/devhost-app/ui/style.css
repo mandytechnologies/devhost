@@ -215,3 +215,4 @@ label.line input[type=checkbox]{width:16px;height:16px;accent-color:var(--accent
 .line.improw.skipped .grow, .line.improw.skipped .imp { opacity: .55; }
 .impall { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
 .impall span { margin-right: auto; font-size: 12.5px; color: var(--soft); }
+.btn.sm.kvedit { height: 24px; padding: 0 8px; font-size: 11.5px; margin-left: 6px; font-family: inherit; }

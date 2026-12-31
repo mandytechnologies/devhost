@@ -142,6 +142,17 @@ async fn add_site(args: AddSiteArgs) -> Result<SiteStatus, String> {
 }
 
 #[tauri::command]
+async fn update_site(name: String, folder: Option<String>, domain: Option<String>) -> Result<SiteStatus, String> {
+    blocking(move || {
+        let _g = lock();
+        let paths = Paths::discover()?;
+        engine::update_site(&paths, &runner(), &name, folder.as_deref().map(std::path::Path::new), domain.as_deref())?;
+        status_of(&paths, &name)
+    })
+    .await
+}
+
+#[tauri::command]
 async fn remove_site(name: String) -> Result<(), String> {
     blocking(move || {
         let _g = lock();
@@ -880,6 +891,7 @@ fn main() {
             mamp_databases,
             copy_mamp_database,
             add_site,
+            update_site,
             remove_site,
             set_php,
             start_services,

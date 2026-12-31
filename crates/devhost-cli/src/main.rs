@@ -27,6 +27,16 @@ struct Cli {
 enum Cmd {
     /// One-time setup: download the web server, PHP, database and mail catcher
     Setup,
+    /// Change a site's folder or address: `devhost edit vipauto --folder ~/Sites/vipauto`
+    Edit {
+        site: String,
+        /// The folder the site is in now (no files are moved)
+        #[arg(long)]
+        folder: Option<std::path::PathBuf>,
+        /// New local address, for example my-site.local
+        #[arg(long)]
+        domain: Option<String>,
+    },
     /// Create devhost.yaml in the current folder
     Init {
         /// Site name (default: the folder name)
@@ -342,6 +352,15 @@ fn run() -> Result<()> {
                 engine::stop_site(&paths, &runner, &cfg.name)?;
                 println!("✓ Stopped {}", cfg.name);
             }
+            Ok(())
+        }
+
+        Cmd::Edit { site, folder, domain } => {
+            if folder.is_none() && domain.is_none() {
+                anyhow::bail!("say what to change with --folder or --domain");
+            }
+            let cfg = engine::update_site(&paths, &runner, &site, folder.as_deref(), domain.as_deref())?;
+            println!("✓ {site} is now {}", cfg.url());
             Ok(())
         }
 

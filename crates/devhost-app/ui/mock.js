@@ -73,6 +73,7 @@
       { domain: 'shop.local', folder: '/Users/abdul/Sites/shop', php: '8.2', database: null, status: 'already in DevHost', ok: true, changes: false },
     ].map((l) => (skip.includes(l.domain) ? { ...l, status: 'skipped by you', changes: false } : l)); },
     add_site: async ({ args }) => { await wait(1500); sites.push({ name: args.name, domain: args.domain, php: args.php, https: args.https, folder: args.folder, running: true }); return view(get(args.name)); },
+    update_site: async ({ name, folder, domain }) => { await wait(600); const x = get(name); if (folder) x.folder = folder; if (domain) x.domain = domain; return view(x); },
     set_php: async ({ name, version }) => { await wait(900); get(name).php = version; return view(get(name)); },
     remove_site: async ({ name }) => { sites.splice(sites.indexOf(get(name)), 1); },
     start_services: async () => { await wait(1200); sites.forEach((s) => (s.running = true)); state.on = true; return []; },

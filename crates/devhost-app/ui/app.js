@@ -599,8 +599,9 @@ function openAdd() {
     <div class="f"><label>Local address</label><input class="field" id="a-domain" placeholder="my-site.local" autocomplete="off" spellcheck="false"></div></div>
     <div class="two"><div class="f"><label>PHP version</label><select id="a-php">${S.php.map((v) => `<option ${v === f.php ? 'selected' : ''}>${v}</option>`).join('')}</select></div>
     <div class="f"><label>Public folder <span style="font-weight:400;color:var(--muted)">(optional)</span></label><input class="field" id="a-docroot" placeholder="public" autocomplete="off" spellcheck="false"></div></div>
-    <div class="f"><label>Database <span style="font-weight:400;color:var(--muted)">(optional)</span></label><select id="a-db"><option value="">New database (named after the site)</option>${(S.dbs || []).filter((d) => /^[A-Za-z0-9_]+$/.test(d.name)).map((d) => `<option value="${esc(d.name)}">${esc(d.name)}${d.site ? ' (used by ' + esc(d.site) + ')' : ''}</option>`).join('')}</select>
-      <div class="hint">Pick one you already imported.</div></div>
+    <div class="f"><label>Database <span style="font-weight:400;color:var(--muted)">(optional)</span></label><select id="a-db"><option value="">New database (named after the site)</option><option value="+">New database with my own name…</option>${(S.dbs || []).filter((d) => /^[A-Za-z0-9_]+$/.test(d.name)).map((d) => `<option value="${esc(d.name)}">${esc(d.name)}${d.site ? ' (used by ' + esc(d.site) + ')' : ''}</option>`).join('')}</select>
+      <input class="field mono" id="a-dbname" aria-label="Database name" placeholder="my_database" autocapitalize="off" autocomplete="off" spellcheck="false" hidden>
+      <div class="hint">Leave the first choice to create one automatically, or name your own, or pick one you already have.</div></div>
     <div class="f"><div class="toggle-row"><button class="switch on" id="a-https" role="switch" aria-checked="true" aria-label="Use HTTPS"></button><span>Use trusted HTTPS</span></div>
       <div class="hint">DevHost makes a certificate your browser trusts. macOS may ask for your password the first time.</div></div>
     <div class="acts"><button class="btn ghost" data-close>Cancel</button><button class="btn" id="a-go">Add and start</button></div></div>`;
@@ -611,7 +612,7 @@ function openAdd() {
     const sel = q('#a-db');
     if (!sel || !S.dbs) return;
     const keep = sel.value;
-    sel.innerHTML = '<option value="">New database (named after the site)</option>' + S.dbs.filter((d) => /^[A-Za-z0-9_]+$/.test(d.name)).map((d) => `<option value="${esc(d.name)}">${esc(d.name)}${d.site ? ' (used by ' + esc(d.site) + ')' : ''}</option>`).join('');
+    sel.innerHTML = '<option value="">New database (named after the site)</option><option value="+">New database with my own name…</option>' + S.dbs.filter((d) => /^[A-Za-z0-9_]+$/.test(d.name)).map((d) => `<option value="${esc(d.name)}">${esc(d.name)}${d.site ? ' (used by ' + esc(d.site) + ')' : ''}</option>`).join('');
     sel.value = keep;
   };
   if (!S.dbs) invoke('list_databases').then((d) => { S.dbs = d; fillDbs(); }).catch(() => {});
@@ -632,23 +633,62 @@ function openAdd() {
   };
   q('#a-domain').oninput = (e) => { f.domainTouched = true; f.domain = e.target.value.trim(); };
   q('#a-php').onchange = (e) => { f.php = e.target.value; };
-  q('#a-db').onchange = (e) => { f.database = e.target.value; };
+  q('#a-db').onchange = (e) => {
+    f.database = e.target.value;
+    q('#a-dbname').hidden = f.database !== '+';
+    q('#a-dbname').placeholder = `${(f.name || 'my-site').replace(/-/g, '_')}_db`;
+    if (f.database === '+') q('#a-dbname').focus();
+  };
   q('#a-docroot').oninput = (e) => { f.docroot = e.target.value.trim(); };
   q('#a-https').onclick = (e) => { f.https = !f.https; e.target.classList.toggle('on', f.https); e.target.setAttribute('aria-checked', f.https); };
   q('#a-go').onclick = async () => {
     if (!f.folder) return toast('Choose your website folder first.', true);
     const name = f.name || slug(f.folder.split('/').pop());
     const domain = f.domain || `${name}.local`;
+    // A blank name means the default, <site>_db.
+    const database = f.database === '+' ? q('#a-dbname').value.trim() : f.database;
+    if (f.database === '+' && database && !/^[A-Za-z0-9_]{1,64}$/.test(database)) return toast('A database name can use letters, numbers and underscores only.', true);
     root.innerHTML = '';
     pollProgress();
     S.pending = { name, folder: f.folder, php: f.php, url: `${f.https ? 'https' : 'http'}://${domain}` };
     S.page = 'sites'; render();
     try {
-      await invoke('add_site', { args: { folder: f.folder, name, domain, php: f.php, docroot: f.docroot || '.', https: f.https, database: f.database || null } });
+      await invoke('add_site', { args: { folder: f.folder, name, domain, php: f.php, docroot: f.docroot || '.', https: f.https, database: database || null } });
       toast(`${name} is running at ${S.pending.url}`);
     } catch (e) { toast(String(e), true); }
     S.pending = null;
     await refresh();
+  };
+}
+
+// Change the folder and the main address of a site that is already added.
+function openEdit(name) {
+  const s = siteByName(name);
+  if (!s) return;
+  let folder = s.folder;
+  const root = $('#modal-root');
+  root.innerHTML = `<div class="scrim" data-close></div>
+  <div class="modal" role="dialog" aria-label="Edit ${esc(name)}"><h2>Edit ${esc(name)}</h2>
+    <div class="f"><label>Website folder</label><div class="pick"><input class="field" id="e-folder" value="${esc(tilde(folder))}" readonly><button class="btn ghost" id="e-browse">Browse…</button></div>
+      <div class="hint">DevHost only points to the new folder. No files are moved or deleted.</div></div>
+    <div class="f"><label>Local address</label><input class="field" id="e-domain" value="${esc(s.domain)}" autocapitalize="off" autocomplete="off" spellcheck="false">
+      <div class="hint">WordPress and Magento also save the address in their database. Update it there if you change this.</div></div>
+    <div class="acts"><button class="btn ghost" data-close>Cancel</button><button class="btn" id="e-go">Save</button></div></div>`;
+  const q = (id) => $(id, root);
+  root.onclick = (e) => { if (e.target.closest('[data-close]')) root.innerHTML = ''; };
+  q('#e-browse').onclick = (e) => track(e.currentTarget, (async () => {
+    try {
+      const p = await invoke('choose_folder');
+      if (p) { folder = p; q('#e-folder').value = tilde(p); }
+    } catch (err) { toast(String(err), true); }
+  })());
+  q('#e-go').onclick = () => {
+    const domain = q('#e-domain').value.trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/+$/, '');
+    if (!domain) return toast('Type a local address such as my-site.local', true);
+    const moved = folder !== s.folder, renamed = domain !== s.domain;
+    root.innerHTML = '';
+    if (!moved && !renamed) return;
+    act(name, 'Saving… (your password may be needed)', () => invoke('update_site', { name, folder: moved ? folder : null, domain: renamed ? domain : null }), `${name} was updated`);
   };
 }
 
@@ -659,7 +699,7 @@ const siteByName = (n) => S.sites.find((s) => s.name === n);
 
 function syncPanel() {
   const s = S.panel && siteByName(S.panel);
-  const sig = s ? [s.running, s.php, s.https, siteBusy(s.name), !!s.search, s.database, s.search_engine, (s.aliases || []).join(',')].join('|') : 'none';
+  const sig = s ? [s.domain, s.folder, s.running, s.php, s.https, siteBusy(s.name), !!s.search, s.database, s.search_engine, (s.aliases || []).join(',')].join('|') : 'none';
   if (sig === panelSig) return;
   panelSig = sig;
   if (!s) { $('#panel-root').innerHTML = ''; panelShown = ''; return; }
@@ -682,8 +722,8 @@ function drawPanel(s) {
     <h2>${esc(s.name)}</h2>
     <div class="status ${busy ? 'busy' : s.running ? 'run' : 'stop'}" style="margin-top:6px">${busy ? '<span class="spin"></span>' : ''}<span>${esc(busy || (s.running ? 'Running' : 'Stopped'))}</span></div>
     <div class="kv">
-      <div class="k">Address</div><div class="v"><a href="#" data-site="${esc(s.name)}" style="color:var(--accent)">${esc(s.url)}</a></div>
-      <div class="k">Folder</div><div class="v mono" style="font-size:12px">${esc(tilde(s.folder))}</div>
+      <div class="k">Address</div><div class="v"><a href="#" data-site="${esc(s.name)}" style="color:var(--accent)">${esc(s.url)}</a> <button class="btn ghost sm kvedit" data-editsite="${esc(s.name)}" aria-label="Edit address" ${busy ? 'disabled' : ''}>Edit</button></div>
+      <div class="k">Folder</div><div class="v mono" style="font-size:12px">${esc(tilde(s.folder))} <button class="btn ghost sm kvedit" data-editsite="${esc(s.name)}" aria-label="Edit folder" ${busy ? 'disabled' : ''}>Edit</button></div>
       <div class="k">PHP</div><div class="v"><select id="p-php" ${busy ? 'disabled' : ''}>${S.php.map((v) => `<option ${v === s.php ? 'selected' : ''}>${v}</option>`).join('')}</select></div>
       <div class="k">HTTPS</div><div class="v">${s.https ? 'Trusted certificate' : 'Off'}</div>
       <div class="k">Database</div><div class="v"><select id="p-db" ${busy ? 'disabled' : ''}>${dbOptions(s)}</select></div>
@@ -1004,6 +1044,8 @@ function onDocClick(e) {
   if (t.closest('[data-checkupdate]')) return checkUpdate(true);
   if (t.closest('[data-installupdate]')) return installUpdate();
   if (t.closest('[data-add]')) return openAdd();
+  const es = get('data-editsite');
+  if (es) return openEdit(es);
   if (t.closest('[data-closepanel]')) return closePanel();
 
   const site = get('data-site');

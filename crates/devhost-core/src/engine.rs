@@ -1170,6 +1170,65 @@ fn apply_addresses(paths: &Paths, r: &Runner, root: &Path, cfg: &SiteConfig) -> 
     Ok(())
 }
 
+/// Change a registered site's folder and/or main address. The name, database, aliases and
+/// other settings stay. No files are moved or deleted.
+pub fn update_site(paths: &Paths, r: &Runner, name: &str, folder: Option<&Path>, domain: Option<&str>) -> Result<SiteConfig> {
+    let old = Registry::load(paths)?;
+    let Some(entry) = old.sites.get(name).cloned() else { bail!("no site named '{name}'") };
+    let root = match folder {
+        Some(f) => {
+            if !f.is_dir() {
+                bail!("{} is not a folder", f.display());
+            }
+            fs::canonicalize(f)?
+        }
+        None => entry.root.clone(),
+    };
+    if !root.is_dir() {
+        bail!("the folder {} no longer exists. Choose where the site is now", entry.root.display());
+    }
+    if let Some(other) = old.sites.values().find(|e| e.name != name && e.root == root) {
+        bail!("that folder is already used by the site '{}'", other.name);
+    }
+
+    // The settings come from the old folder. If it was moved or renamed, they moved with it.
+    let from_file = |dir: &Path| SiteConfig::load(&dir.join(CONFIG_FILE)).ok().filter(|c| c.name == name);
+    let mut cfg = from_file(&entry.root).or_else(|| from_file(&root)).unwrap_or_else(|| {
+        let mut c = SiteConfig::new(name, &entry.domain, &entry.php);
+        c.https = entry.https;
+        c.aliases = entry.aliases.clone();
+        c.search = entry.search;
+        c.search_engine = entry.search_engine.clone();
+        c
+    });
+    if let Some(d) = domain {
+        if let Some(d) = split_addresses(d).first() {
+            cfg.domain = d.clone();
+        }
+    }
+    if !cfg.docroot_clean().is_empty() && !root.join(cfg.docroot_clean()).is_dir() {
+        cfg.docroot = ".".into();
+    }
+    cfg.validate()?;
+
+    let mut new = old.clone();
+    new.remove(name);
+    new.register(&cfg, &root)?; // refuses an address another site uses
+    let enabled = paths.enabled_file(name);
+    let previous = fs::read_to_string(&enabled).ok();
+    new.save(paths)?;
+    if let Err(e) = apply_addresses(paths, r, &root, &cfg) {
+        // For example the password prompt was cancelled: put everything back.
+        old.save(paths)?;
+        if let Some(text) = previous {
+            fs::write(&enabled, text)?;
+        }
+        return Err(e);
+    }
+    cfg.save(&root.join(CONFIG_FILE))?;
+    Ok(cfg)
+}
+
 fn split_addresses(text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for a in text.split(|c: char| c.is_whitespace() || c == ',' || c == ';') {
@@ -1518,8 +1577,20 @@ pub fn init_site(new: &NewSite, force: bool) -> Result<(SiteConfig, bool)> {
         bail!("{} is not a folder", new.folder.display());
     }
     let file = new.folder.join(CONFIG_FILE);
+    if let Some(db) = new.database.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
+        check_db_name(db)?;
+    }
     if file.exists() && !force {
-        return Ok((SiteConfig::load(&file)?, false));
+        let mut cfg = SiteConfig::load(&file)?;
+        // A database typed or picked now wins over the one saved in the folder earlier.
+        if let Some(db) = new.database.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
+            if cfg.db_name() != db {
+                cfg.database = Some(db.to_string());
+                cfg.validate()?;
+                cfg.save(&file)?;
+            }
+        }
+        return Ok((cfg, false));
     }
     let folder_name = new
         .folder

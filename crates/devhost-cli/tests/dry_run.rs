@@ -106,3 +106,34 @@ fn start_without_config_explains_what_to_do() {
     assert!(!out.status.success());
     assert!(text(&out).contains("devhost init"));
 }
+
+#[test]
+fn edit_folder_and_address() {
+    let tmp = tempfile::tempdir().unwrap();
+    let project = tmp.path().join("shop");
+    let wrong = project.join("wp-admin");
+    fs::create_dir_all(&wrong).unwrap();
+    let home = tmp.path().join("devhost-home");
+    let hosts = tmp.path().join("hosts");
+    fs::write(&hosts, "127.0.0.1 localhost\n").unwrap();
+
+    let out = devhost(&wrong, &home, &hosts, &["init", "--name", "shop", "--domain", "shop.local"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let out = devhost(&wrong, &home, &hosts, &["--dry-run", "start"]);
+    assert!(out.status.success(), "{}", text(&out));
+
+    let out = devhost(tmp.path(), &home, &hosts, &["--dry-run", "edit", "shop", "--folder", project.to_str().unwrap(), "--domain", "https://Store.local/"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let yaml = fs::read_to_string(project.join("devhost.yaml")).unwrap();
+    assert!(yaml.contains("domain: store.local"), "{yaml}");
+    assert!(yaml.contains("name: shop"), "{yaml}");
+    let list = fs::read_to_string(&hosts).unwrap();
+    assert!(list.contains("store.local") && !list.contains("shop.local"), "{list}");
+    let sites = fs::read_to_string(home.join("sites.json")).unwrap();
+    assert!(sites.contains("store.local") && !sites.contains("wp-admin"), "{sites}");
+
+    // a folder that does not exist changes nothing
+    let out = devhost(tmp.path(), &home, &hosts, &["--dry-run", "edit", "shop", "--folder", "/no/such/folder"]);
+    assert!(!out.status.success());
+    assert_eq!(sites, fs::read_to_string(home.join("sites.json")).unwrap());
+}

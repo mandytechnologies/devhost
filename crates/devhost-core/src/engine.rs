@@ -1366,20 +1366,23 @@ pub fn db_import_to(paths: &Paths, r: &Runner, v: Db, db: &str, file: &Path) -> 
     components::ensure(paths, r, &[v.component()])?;
     ensure_db(paths, r, v)?;
     mysql_exec(paths, r, v, &create_database_sql(db), true)?;
-    load_dump(paths, r, v, db, &client_args(paths, v, true, &[db]), file)
+    let _progress = CopyProgress;
+    let stage = format!("Importing {db} into MySQL {}", v.id());
+    let on = |sent: f64| components::copy_progress(&stage, sent);
+    load_dump(paths, r, v, db, &client_args(paths, v, true, &[db]), file, &on)
 }
 
 /// Feed a dump to a server, converted first when the server is 5.7. The file is not changed.
-fn load_dump(paths: &Paths, r: &Runner, v: Db, db: &str, args: &[String], file: &Path) -> Result<()> {
+fn load_dump(paths: &Paths, r: &Runner, v: Db, db: &str, args: &[String], file: &Path, on: &dyn Fn(f64)) -> Result<()> {
     let program = s(&v.bin(paths, "mysql"));
     if v != Db::V57 || r.dry_run {
-        return r.run_sql_file(&program, &refs(args), file);
+        return r.run_sql_file_progress(&program, &refs(args), file, on);
     }
     let folder = paths.home.join("backups");
     fs::create_dir_all(&folder)?;
     let copy = folder.join(format!("{db}-for-mysql-5.7.sql"));
     crate::mysql::dump_for_57(file, &copy).with_context(|| format!("could not prepare {} for MySQL 5.7", file.display()))?;
-    let result = r.run_sql_file(&program, &refs(args), &copy);
+    let result = r.run_sql_file_progress(&program, &refs(args), &copy, on);
     let _ = fs::remove_file(&copy);
     result
 }
@@ -1389,7 +1392,11 @@ pub fn db_export_from(paths: &Paths, r: &Runner, v: Db, db: &str, file: &Path) -
     components::ensure(paths, r, &[v.component()])?;
     ensure_db(paths, r, v)?;
     let args = client_args(paths, v, true, &[db]);
-    r.run_to_file(&s(&v.bin(paths, "mysqldump")), &refs(&args), file)
+    // Only for the progress figure, so a failure here must not stop the export.
+    let mb = if r.dry_run { 0.0 } else { databases_on(paths, r, v).ok().and_then(|rows| rows.into_iter().find(|d| d.name == db)).map(|d| d.mb).unwrap_or(0.0) };
+    let _progress = CopyProgress;
+    let stage = format!("Exporting {db} from MySQL {}", v.id());
+    export_watched(r, &s(&v.bin(paths, "mysqldump")), &refs(&args), file, mb, &stage, 1.0)
 }
 
 /// One database on a MySQL server.
@@ -1520,6 +1527,35 @@ pub fn set_site_mysql(paths: &Paths, r: &Runner, name: &str, version: &str) -> R
     Ok(note)
 }
 
+/// Run mysqldump into `file`. It says nothing while it works, so the progress is the file's size
+/// against the database's size (`mb`), filling `span` of the bar.
+fn export_watched(r: &Runner, program: &str, args: &[&str], file: &Path, mb: f64, stage: &str, span: f64) -> Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let expected = (mb * 1_048_576.0).max(1.0);
+    let finished = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !finished.load(Ordering::Relaxed) {
+                let size = fs::metadata(file).map(|m| m.len()).unwrap_or(0) as f64;
+                components::copy_progress(stage, (size / expected).min(0.99) * span);
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        });
+        let result = r.run_to_file(program, args, file);
+        finished.store(true, Ordering::Relaxed);
+        result
+    })
+}
+
+/// Takes the progress line away when a copy ends, however it ends.
+struct CopyProgress;
+
+impl Drop for CopyProgress {
+    fn drop(&mut self) {
+        components::copy_progress_clear();
+    }
+}
+
 /// Copy one database from a version to another, unless the target already has it.
 fn copy_between(paths: &Paths, r: &Runner, from: Db, to: Db, db: &str) -> Result<String> {
     let create = create_database_sql(db);
@@ -1534,9 +1570,15 @@ fn copy_between(paths: &Paths, r: &Runner, from: Db, to: Db, db: &str) -> Result
     }
     components::ensure(paths, r, &[from.component()])?;
     ensure_db(paths, r, from)?;
-    if !r.dry_run && !databases_on(paths, r, from)?.iter().any(|d| d.name == db && d.tables > 0) {
-        mysql_exec(paths, r, to, &create, true)?;
-        return Ok(format!("{db} had no tables, so it starts empty"));
+    let mut mb = 0.0;
+    if !r.dry_run {
+        match databases_on(paths, r, from)?.iter().find(|d| d.name == db && d.tables > 0) {
+            Some(d) => mb = d.mb,
+            None => {
+                mysql_exec(paths, r, to, &create, true)?;
+                return Ok(format!("{db} had no tables, so it starts empty"));
+            }
+        }
     }
     let folder = paths.home.join("backups");
     if !r.dry_run {
@@ -1544,11 +1586,17 @@ fn copy_between(paths: &Paths, r: &Runner, from: Db, to: Db, db: &str) -> Result
     }
     let file = folder.join(format!("{db}-from-mysql-{}.sql", from.id()));
     let dump = client_args(paths, from, true, &["--single-transaction", "--routines", "--events", "--loose-set-gtid-purged=OFF", "--no-tablespaces", db]);
-    r.run_to_file(&s(&from.bin(paths, "mysqldump")), &refs(&dump), &file)
-        .with_context(|| format!("could not export {db} from MySQL {}", from.id()))?;
+    let _progress = CopyProgress;
+    let exporting = format!("Exporting {db} from MySQL {}", from.id());
+    components::copy_progress(&exporting, 0.0);
+    let exported = export_watched(r, &s(&from.bin(paths, "mysqldump")), &refs(&dump), &file, mb, &exporting, 0.4);
+    exported.with_context(|| format!("could not export {db} from MySQL {}", from.id()))?;
     mysql_exec(paths, r, to, &create, true)?;
+    let importing = format!("Importing {db} into MySQL {}", to.id());
+    components::copy_progress(&importing, 0.4);
     let load = client_args(paths, to, true, &["--default-character-set=utf8mb4", db]);
-    if let Err(e) = load_dump(paths, r, to, db, &load, &file) {
+    let on = |sent: f64| components::copy_progress(&importing, 0.4 + sent * 0.6);
+    if let Err(e) = load_dump(paths, r, to, db, &load, &file, &on) {
         // Only the half-made copy is removed: the target had no tables before.
         let _ = mysql_exec(paths, r, to, &format!("DROP DATABASE `{db}`"), true);
         bail!("{db} could not be copied to MySQL {}, so it stays on {}. {e:#}", to.id(), from.id());
@@ -1564,16 +1612,21 @@ pub fn copy_databases(paths: &Paths, r: &Runner, items: &[(Db, String)], version
         bail!("switch MySQL {} on first, on the MySQL page", to.id());
     }
     let (mut done, mut failed) = (Vec::new(), Vec::new());
+    let todo = items.iter().filter(|(from, _)| *from != to).count();
+    let mut at = 0;
     for (from, db) in items {
         if *from == to {
             done.push(format!("{db} is already on MySQL {}", to.id()));
             continue;
         }
+        components::copy_batch(at, todo);
+        at += 1;
         match copy_one(paths, r, *from, to, db) {
             Ok(note) => done.push(note),
             Err(e) => failed.push(format!("{db}: {e:#}")),
         }
     }
+    components::copy_batch(0, 1);
     if !failed.is_empty() {
         let rest = if done.is_empty() { String::new() } else { format!(". The others: {}", done.join(". ")) };
         bail!("Not changed: {}{rest}", failed.join(". "));

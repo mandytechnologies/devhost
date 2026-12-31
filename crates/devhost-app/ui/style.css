@@ -219,6 +219,7 @@ label.line input[type=checkbox]{width:16px;height:16px;accent-color:var(--accent
 .card.note ol { margin: 8px 0 12px; padding-left: 20px; line-height: 1.7; }
 .card.note .cmd { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin: 4px 0; }
 .card.note code { font-family: var(--mono); font-size: 12.5px; background: var(--chip); padding: 4px 8px; border-radius: 6px; user-select: text; }
+.card.dbjob { position: sticky; top: 0; z-index: 2; box-shadow: 0 6px 16px rgba(0,0,0,.08); }
 select.dbver { width: auto; flex: none; margin-left: auto; }
 select.dbver:disabled { opacity: .55; }
 select.mampver { width: auto; flex: none; height: 28px; font-size: 12.5px; }

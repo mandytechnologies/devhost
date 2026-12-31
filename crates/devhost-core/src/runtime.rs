@@ -112,6 +112,11 @@ impl Runner {
     /// Feed an SQL dump to a command, leaving out `CREATE DATABASE` and `USE` lines so the
     /// tables always land in the database the command names (dumps often name their own).
     pub fn run_sql_file(&self, program: &str, args: &[&str], file: &Path) -> Result<()> {
+        self.run_sql_file_progress(program, args, file, &|_| {})
+    }
+
+    /// Like `run_sql_file`, telling `on` how much of the file has been sent (0.0 to 1.0).
+    pub fn run_sql_file_progress(&self, program: &str, args: &[&str], file: &Path, on: &dyn Fn(f64)) -> Result<()> {
         use std::io::{BufRead, BufReader, Read, Write};
         self.echo(program, args, &format!(" < {} (without CREATE DATABASE / USE)", file.display()));
         if self.dry_run {
@@ -131,6 +136,8 @@ impl Runner {
             let _ = stderr.read_to_string(&mut s);
             s
         });
+        let size = input.metadata().map(|m| m.len()).unwrap_or(0).max(1);
+        let (mut sent, mut shown) = (0u64, 0u64);
         let mut reader = BufReader::new(input);
         let mut line = Vec::new();
         let mut write_err = None;
@@ -138,6 +145,11 @@ impl Runner {
             line.clear();
             if reader.read_until(b'\n', &mut line)? == 0 {
                 break;
+            }
+            sent += line.len() as u64;
+            if sent * 100 / size != shown {
+                shown = sent * 100 / size;
+                on(sent as f64 / size as f64);
             }
             if is_database_line(&line) {
                 continue;
@@ -272,5 +284,24 @@ mod sql_tests {
         assert!(!is_database_line(b"CREATE TABLE `users` (\n"));
         assert!(!is_database_line(b"INSERT INTO t VALUES ('USE x');\n"));
         assert!(!is_database_line(b"USERS are fine\n"));
+    }
+}
+
+#[cfg(test)]
+mod progress_tests {
+    use super::*;
+
+    #[test]
+    fn sql_file_reports_how_much_was_sent() {
+        let file = std::env::temp_dir().join(format!("devhost-progress-{}.sql", std::process::id()));
+        std::fs::write(&file, "SELECT 1;\n".repeat(500)).unwrap();
+        let seen = std::cell::RefCell::new(Vec::new());
+        Runner::new(false)
+            .run_sql_file_progress("sh", &["-c", "cat > /dev/null"], &file, &|f| seen.borrow_mut().push(f))
+            .unwrap();
+        let seen = seen.into_inner();
+        assert!(seen.windows(2).all(|w| w[0] <= w[1]));
+        assert_eq!(seen.last(), Some(&1.0));
+        let _ = std::fs::remove_file(file);
     }
 }

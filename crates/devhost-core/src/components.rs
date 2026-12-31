@@ -216,6 +216,27 @@ pub fn progress() -> Option<Progress> {
     PROGRESS.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+// ---------- database copy progress ----------
+
+/// Which database of the batch is being copied: (position from 0, how many).
+static BATCH: Mutex<(usize, usize)> = Mutex::new((0, 1));
+
+pub fn copy_batch(index: usize, count: usize) {
+    *BATCH.lock().unwrap_or_else(|e| e.into_inner()) = (index, count.max(1));
+}
+
+/// `done` is how far the current database is, from 0.0 to 1.0.
+pub fn copy_progress(stage: &str, done: f64) {
+    let (index, count) = *BATCH.lock().unwrap_or_else(|e| e.into_inner());
+    let percent = (((index as f64 + done.clamp(0.0, 1.0)) / count as f64) * 100.0) as u8;
+    let stage = if count > 1 { format!("{} of {count}: {stage}", index + 1) } else { stage.to_string() };
+    set_progress(Some(Progress { label: "database".into(), bytes: 0, total: 0, percent: Some(percent.min(100)), stage }));
+}
+
+pub fn copy_progress_clear() {
+    set_progress(None);
+}
+
 fn set_progress(p: Option<Progress>) {
     *PROGRESS.lock().unwrap_or_else(|e| e.into_inner()) = p;
 }

@@ -286,13 +286,15 @@ pub fn export_dbs(paths: &Paths, r: &Runner, names: &[String]) -> Result<PathBuf
     let dir = PathBuf::from(home).join("Downloads").join(format!("devhost-databases-{stamp}"));
     fs::create_dir_all(&dir)?;
     let mut failed = Vec::new();
-    for db in names {
+    for (at, db) in names.iter().enumerate() {
+        crate::components::copy_batch(at, names.len());
         let (v, name) = db_key(db);
         let file = if v == Db::V84 { format!("{name}.sql") } else { format!("{name}-mysql-{}.sql", v.id()) };
         if let Err(e) = engine::db_export_from(paths, r, v, name, &dir.join(file)) {
             failed.push(format!("{db}: {e:#}"));
         }
     }
+    crate::components::copy_batch(0, 1);
     if !failed.is_empty() {
         bail!("{} of {} failed. {}", failed.len(), names.len(), failed.join("; "));
     }

@@ -843,7 +843,7 @@ function changeMysql(s, select) {
     }, '');
 }
 
-const runImport = (key) => act('*', null, () => invoke('import_database', { name: key }), (ok) => (ok ? `Imported into ${dbLabel(key)}` : 'Import cancelled')).then(loadDbs);
+const runImport = (key) => act('*', `Choose the .sql file to import into ${dbLabel(key)}…`, () => invoke('import_database', { name: key }), (ok) => (ok ? `Imported into ${dbLabel(key)}` : 'Import cancelled')).then(loadDbs);
 
 // Import a .sql file into a database, on the version picked here.
 function openImport(key) {
@@ -980,6 +980,14 @@ document.addEventListener('change', (e) => {
   if (to) changeDbVersions(to);
 });
 
+// The running job on the Databases page, with a bar. Without a figure the bar just moves.
+function dbProgress() {
+  const busy = S.busy['*'];
+  if (!busy) return '';
+  const pct = S.dl ? S.dlPct : null;
+  return `<div class="card dbjob" role="status"><div class="t" style="font-weight:600">${esc(S.dl || busy)}</div><div class="pbar${pct == null ? ' ind' : ''}" aria-hidden="true"><span style="${pct == null ? '' : `width:${pct}%`}"></span></div></div>`;
+}
+
 function pageDatabases() {
   const conn = `<div class="card"><h3>Connect from your Mac</h3><p class="mono" style="margin-top:6px;user-select:text">Host 127.0.0.1 · Port ${S.cfg ? S.cfg.mysql_port : 3306} · User root · Password root</p>
       ${dbVersions().filter((v) => v.enabled && v.id !== '8.4').map((v) => `<p class="mono" style="user-select:text">MySQL ${v.id}: port ${v.port}</p>`).join('')}
@@ -997,6 +1005,7 @@ function pageDatabases() {
   return `<div class="head" data-tauri-drag-region><div data-tauri-drag-region><h1>Databases</h1><div class="sub">${S.dbs.length} on the running MySQL server${new Set(S.dbs.map((d) => d.mysql)).size > 1 ? 's' : ''}</div></div>
     <div class="tools"><button class="btn ghost" data-dbreload>Refresh</button><button class="btn" data-dbexportsel ${n ? '' : 'disabled'}>Export selected${n ? ` (${n})` : ''}</button></div></div>
     <div class="scroll"><div class="body">${conn}
+      ${dbProgress()}
       <div style="display:flex;gap:16px;align-items:center;margin:4px 0 8px"><label style="display:flex;gap:8px;align-items:center;font-weight:600"><input type="checkbox" data-dbselall ${allOn ? 'checked' : ''}> Select all</label><input class="field" id="dbq" style="flex:1;max-width:360px" placeholder="Find a database or site…" value="${esc(S.dbQ)}" autocomplete="off" spellcheck="false">${dbVersionPick(n)}</div>
       <div id="dbrows">${dbRowsHtml()}</div>
     </div></div>`;
@@ -1289,7 +1298,7 @@ function onDocClick(e) {
   if (dbd) {
     const d = dbOnKey(dbd);
     return confirmBox(`Delete ${dbLabel(dbd)}?`, `This permanently deletes the database and its ${d ? d.tables : ''} tables${d && d.site ? `. The site ${d.site} uses it and will stop working until you import it again` : ''}. Export it first if you may need it.`, 'Delete', async () => {
-      await act('*', 'Deleting…', () => invoke('drop_database', { name: dbd }), `${dbLabel(dbd)} was deleted`);
+      await act('*', `Deleting ${dbLabel(dbd)}…`, () => invoke('drop_database', { name: dbd }), `${dbLabel(dbd)} was deleted`);
       loadDbs();
     });
   }

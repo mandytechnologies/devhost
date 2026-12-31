@@ -1,6 +1,7 @@
 //! Import sites from MAMP Pro. MAMP Pro writes every host into Apache config files;
 //! we read the HTTPS one (`httpd-ssl.conf`) for the domain, folder and PHP version.
 
+use crate::mysql::Db;
 use crate::config::{slugify, SiteConfig, DEFAULT_PHP, SUPPORTED_PHP, CONFIG_FILE};
 use crate::engine;
 use crate::paths::Paths;
@@ -319,13 +320,32 @@ pub struct DbCopy {
     pub ok: bool,
     /// True when this database will be copied.
     pub changes: bool,
+    /// Tables DevHost already has under this name, by MySQL version.
+    pub have: std::collections::BTreeMap<String, u32>,
+    /// The site that uses a database of this name.
+    pub site: Option<String>,
+    /// The MySQL version this copy goes into.
+    pub version: String,
+}
+
+/// Sites and the database and MySQL version each one uses.
+fn site_databases(paths: &Paths) -> Vec<(String, String, String)> {
+    Registry::load(paths)
+        .unwrap_or_default()
+        .sites
+        .values()
+        .map(|e| {
+            let db = SiteConfig::load(&e.root.join(CONFIG_FILE)).map(|c| c.db_name()).unwrap_or_else(|_| format!("{}_db", e.name.replace('-', "_")));
+            (e.name.clone(), db, e.mysql.clone())
+        })
+        .collect()
 }
 
 /// MAMP's databases, and which of them DevHost does not have yet.
-pub fn list_with(paths: &Paths, r: &Runner, server: &MampServer) -> Result<Vec<DbCopy>> {
+pub fn list_with(paths: &Paths, r: &Runner, server: &MampServer, want: Option<Db>) -> Result<Vec<DbCopy>> {
     // Fails with a clear message when DevHost's MySQL is not running.
-    // MAMP databases are copied into MySQL 8.4, so only that server counts.
-    let mine: Vec<_> = engine::list_databases(paths, r)?.into_iter().filter(|d| d.mysql == "8.4").collect();
+    let mine = engine::list_databases(paths, r)?;
+    let sites = site_databases(paths);
     let skip = NOT_COPIED.map(|d| format!("'{d}'")).join(",");
     let text = server.query(r, &format!(
         "SELECT s.schema_name, COUNT(t.table_name), COALESCE(ROUND(SUM(t.data_length + t.index_length) / 1048576, 1), 0) \
@@ -335,7 +355,12 @@ pub fn list_with(paths: &Paths, r: &Runner, server: &MampServer) -> Result<Vec<D
     Ok(engine::parse_db_rows(&text)
         .into_iter()
         .map(|d| {
-            let have = mine.iter().find(|m| m.name.eq_ignore_ascii_case(&d.name)).map(|m| m.tables).unwrap_or(0);
+            let copies: std::collections::BTreeMap<String, u32> =
+                mine.iter().filter(|m| m.name.eq_ignore_ascii_case(&d.name)).map(|m| (m.mysql.clone(), m.tables)).collect();
+            let user = sites.iter().find(|(_, db, _)| db.eq_ignore_ascii_case(&d.name));
+            // Unless one is picked: the version its site uses, or the default.
+            let version = want.map(|v| v.id().to_string()).or_else(|| user.map(|u| u.2.clone())).unwrap_or_else(|| Db::V84.id().to_string());
+            let have = copies.get(&version).copied().unwrap_or(0);
             let (status, ok, changes) = if d.name.starts_with('-') || d.name.contains(['/', '\\', '`']) {
                 ("skipped: this name is not supported".to_string(), false, false)
             } else if have > 0 {
@@ -345,7 +370,7 @@ pub fn list_with(paths: &Paths, r: &Runner, server: &MampServer) -> Result<Vec<D
             } else {
                 ("ready to copy".to_string(), true, true)
             };
-            DbCopy { name: d.name, tables: d.tables, mb: d.mb, status, ok, changes }
+            DbCopy { name: d.name, tables: d.tables, mb: d.mb, status, ok, changes, have: copies, site: user.map(|u| u.0.clone()), version }
         })
         .collect())
 }
@@ -385,8 +410,8 @@ fn clean_dump(from: &Path, to: &Path) -> Result<()> {
 
 /// Export one database from MAMP into `out_dir` and import it into DevHost.
 /// A database that already has tables in DevHost is never touched.
-pub fn copy_with(paths: &Paths, r: &Runner, server: &MampServer, name: &str, out_dir: &Path) -> Result<DbCopy> {
-    let Some(mut db) = list_with(paths, r, server)?.into_iter().find(|d| d.name == name) else {
+pub fn copy_with(paths: &Paths, r: &Runner, server: &MampServer, name: &str, out_dir: &Path, v: Db) -> Result<DbCopy> {
+    let Some(mut db) = list_with(paths, r, server, Some(v))?.into_iter().find(|d| d.name == name) else {
         bail!("MAMP has no database called '{name}'");
     };
     if !db.changes {
@@ -407,25 +432,53 @@ pub fn copy_with(paths: &Paths, r: &Runner, server: &MampServer, name: &str, out
     r.run_to_file_env(&dump, &refs, &server.env(), &raw).context("could not export it from MAMP")?;
     clean_dump(&raw, &file)?;
     fs::remove_file(&raw)?;
-    if let Err(e) = engine::db_import_to(paths, r, crate::mysql::Db::V84, name, &file) {
+    if let Err(e) = engine::db_import_to(paths, r, v, name, &file) {
         // It was empty before, so remove the half-copied tables to allow another try.
-        let _ = engine::drop_database(paths, r, crate::mysql::Db::V84, name);
+        let _ = engine::drop_database(paths, r, v, name);
         return Err(e);
     }
     db.status = "copied".into();
     Ok(db)
 }
 
+/// DevHost's default MySQL has to be up already. Other versions are started here, so that
+/// what they hold is seen and nothing is copied over it.
+fn start_versions(paths: &Paths, r: &Runner) -> Result<()> {
+    if !crate::proc::is_running(paths, Db::V84.proc()) {
+        bail!("MySQL is not running. Press Start services first");
+    }
+    let st = crate::settings::Settings::load(paths);
+    for v in Db::ALL.into_iter().filter(|v| *v != Db::V84 && v.enabled(&st)) {
+        engine::start_db(paths, r, v)?;
+    }
+    Ok(())
+}
+
 pub fn databases(paths: &Paths, r: &Runner, password: &str) -> Result<Vec<DbCopy>> {
+    start_versions(paths, r)?;
     let server = find_server(r, password, crate::settings::Settings::load(paths).mysql_port)?;
-    list_with(paths, r, &server)
+    list_with(paths, r, &server, None)
 }
 
 /// Dumps are kept in `~/devhost-migration`, so nothing is lost if a copy needs repeating.
-pub fn copy_database(paths: &Paths, r: &Runner, password: &str, name: &str) -> Result<DbCopy> {
+/// A site that uses the database moves to the same MySQL version, so that it reads the copy.
+pub fn copy_database(paths: &Paths, r: &Runner, password: &str, name: &str, v: Db) -> Result<DbCopy> {
+    start_versions(paths, r)?;
     let server = find_server(r, password, crate::settings::Settings::load(paths).mysql_port)?;
     let home = std::env::var_os("HOME").context("could not find your home folder")?;
-    copy_with(paths, r, &server, name, &Path::new(&home).join("devhost-migration"))
+    let mut done = copy_with(paths, r, &server, name, &Path::new(&home).join("devhost-migration"), v)?;
+    if done.status != "copied" {
+        return Ok(done);
+    }
+    for (site, db, at) in site_databases(paths) {
+        if db.eq_ignore_ascii_case(name) && at != v.id() {
+            match engine::set_site_mysql(paths, r, &site, v.id()) {
+                Ok(_) => done.status.push_str(&format!(", {site} now uses MySQL {}", v.id())),
+                Err(e) => done.status.push_str(&format!(", but {site} stays on MySQL {at}: {e:#}")),
+            }
+        }
+    }
+    Ok(done)
 }
 
 #[cfg(test)]

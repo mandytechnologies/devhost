@@ -193,6 +193,15 @@ fn mysql_ready(paths: &Paths, r: &Runner, v: Db, with_password: bool) -> bool {
     r.succeeds(&s(&v.bin(paths, "mysql")), &refs(&args))
 }
 
+/// Start a version that is switched on, for work that needs it before any site does.
+pub fn start_db(paths: &Paths, r: &Runner, v: Db) -> Result<()> {
+    if !v.enabled(&Settings::load(paths)) {
+        bail!("switch MySQL {} on first, on the MySQL page", v.id());
+    }
+    components::ensure(paths, r, &[v.component()])?;
+    ensure_db(paths, r, v)
+}
+
 /// Make sure one database server is initialised and running.
 fn ensure_db(paths: &Paths, r: &Runner, v: Db) -> Result<()> {
     if skip_db() {

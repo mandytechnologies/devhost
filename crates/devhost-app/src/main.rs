@@ -89,15 +89,25 @@ async fn import_mamp(apply: bool, conf: Option<String>, skip: Vec<String>) -> Re
 /// MAMP's databases, for the preview.
 #[tauri::command]
 async fn mamp_databases(password: String) -> Result<Vec<devhost_core::mamp::DbCopy>, String> {
-    blocking(move || devhost_core::mamp::databases(&Paths::discover()?, &runner(), &password)).await
+    blocking(move || {
+        let _g = lock();
+        devhost_core::mamp::databases(&Paths::discover()?, &runner(), &password)
+    })
+    .await
+}
+
+/// The MySQL version an import goes into; 8.4 unless another is picked.
+fn into_version(version: Option<String>) -> devhost_core::mysql::Db {
+    use devhost_core::mysql::Db;
+    version.as_deref().and_then(Db::parse).unwrap_or(Db::V84)
 }
 
 /// Copy one database from MAMP. The window calls this once per database to show progress.
 #[tauri::command]
-async fn copy_mamp_database(name: String, password: String) -> Result<devhost_core::mamp::DbCopy, String> {
+async fn copy_mamp_database(name: String, password: String, version: Option<String>) -> Result<devhost_core::mamp::DbCopy, String> {
     blocking(move || {
         let _g = lock();
-        devhost_core::mamp::copy_database(&Paths::discover()?, &runner(), &password, &name)
+        devhost_core::mamp::copy_database(&Paths::discover()?, &runner(), &password, &name, into_version(version))
     })
     .await
 }

@@ -215,6 +215,7 @@ label.line input[type=checkbox]{width:16px;height:16px;accent-color:var(--accent
 .line.improw.ready, [data-theme="dark"] .line.improw.ready { background: var(--green-bg); border-color: var(--dot); box-shadow: inset 4px 0 0 var(--dot); }
 .line.improw.ready .imp { color: var(--green); font-weight: 600; }
 .line.improw.skipped .grow, .line.improw.skipped .imp { opacity: .55; }
+select.mampver { width: auto; flex: none; height: 28px; font-size: 12.5px; }
 .impall { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
 .impall span { margin-right: auto; font-size: 12.5px; color: var(--soft); }
 .btn.sm.kvedit { height: 24px; padding: 0 8px; font-size: 11.5px; margin-left: 6px; font-family: inherit; }

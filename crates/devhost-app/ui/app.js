@@ -231,11 +231,12 @@ async function mampChooseFolder() {
 }
 
 // One row of an import list. A row that will be imported is highlighted and can be skipped.
-function mampRow({ title, sub, mono, status, ok, ready, skipped, kind, locked }) {
+function mampRow({ title, sub, mono, status, ok, ready, skipped, kind, locked, pick = '' }) {
   const state = skipped ? ' skipped' : ready ? ' ready' : '';
   const note = skipped ? 'skipped' : status;
   return `<div class="line improw${state}"><div class="grow"><div class="t">${esc(title)}</div><div class="s${mono ? ' mono' : ''}">${esc(sub)}</div></div>
     <div class="imp${ok ? '' : ' bad'}">${esc(note)}</div>
+    ${pick}
     ${ready || skipped ? `<button class="btn ghost sm" data-mampskip="${kind}" data-key="${esc(title)}" aria-label="${skipped ? 'Include' : 'Skip'} ${esc(title)}" ${locked ? 'disabled' : ''}>${skipped ? 'Include' : 'Skip'}</button>` : ''}</div>`;
 }
 
@@ -305,8 +306,8 @@ async function mampDbCopy() {
     d.status = 'copying…';
     if (S.page === 'settings') render();
     try {
-      Object.assign(d, await invoke('copy_mamp_database', { name: d.name, password: m.pass }));
-      if (d.status === 'copied') copied++;
+      Object.assign(d, await invoke('copy_mamp_database', { name: d.name, password: m.pass, version: d.version }));
+      if (d.status.startsWith('copied')) copied++;
     } catch (e) {
       d.status = `failed: ${e}`;
       d.ok = false;
@@ -324,7 +325,7 @@ function mampDbSection() {
   const list = m.list || [];
   const count = list.filter((d) => d.changes && !m.skip.has(d.name)).length;
   const skippedAll = !count && list.some((d) => d.changes);
-  const rows = list.map((d) => mampRow({ title: d.name, sub: `${d.tables} tables · ${d.mb} MB`, status: d.status, ok: d.ok,
+  const rows = list.map((d) => mampRow({ title: d.name, sub: mampDbSub(d), pick: mampDbPick(d, !!m.busy), status: d.status, ok: d.ok,
     ready: d.changes, skipped: d.changes && m.skip.has(d.name), kind: 'db', locked: !!m.busy })).join('');
   return `<div class="line"><div class="grow"><div class="t">Import databases from MAMP</div><div class="s">Copies the tables and content. Start MySQL in MAMP, and press Start services in DevHost first. Databases that already have tables in DevHost are left as they are.</div></div>
       <label class="s" for="mamp-pass">MAMP password</label><input id="mamp-pass" type="password" value="${esc(m.pass)}" style="width:110px" ${m.busy ? 'disabled' : ''}>
@@ -338,6 +339,30 @@ function mampDbSection() {
 }
 
 document.addEventListener('input', (e) => { if (e.target.id === 'mamp-pass') S.mampDb.pass = e.target.value; });
+// What is "already there" depends on the version picked for that database.
+document.addEventListener('change', (e) => {
+  const name = e.target.getAttribute && e.target.getAttribute('data-mampver');
+  if (!name) return;
+  const d = (S.mampDb.list || []).find((x) => x.name === name);
+  d.version = e.target.value;
+  const have = (d.have || {})[d.version] || 0;
+  d.changes = !have && d.tables > 0;
+  d.status = have ? `already in DevHost (${have} tables), left as it is` : d.tables ? 'ready to copy' : 'empty in MAMP, nothing to copy';
+  S.mampDb.skip.delete(name);
+  render();
+});
+
+// The version menu on one database row, and what it means for the site that uses it.
+function mampDbPick(d, locked) {
+  const on = dbVersions().filter((v) => v.enabled);
+  if (on.length < 2 || !d.ok || !d.tables || !d.version) return '';
+  return `<select class="mampver" data-mampver="${esc(d.name)}" aria-label="MySQL version for ${esc(d.name)}" ${locked ? 'disabled' : ''}>${on.map((v) => `<option value="${v.id}" ${v.id === d.version ? 'selected' : ''}>MySQL ${v.id}</option>`).join('')}</select>`;
+}
+function mampDbSub(d) {
+  const site = d.site && siteByName(d.site);
+  const move = site && d.changes && d.version !== (site.mysql || '8.4') ? `, moves to MySQL ${d.version}` : '';
+  return `${d.tables} tables · ${d.mb} MB${d.site ? ` · used by ${d.site}${move}` : ''}`;
+}
 
 // ---------- theme ----------
 
@@ -802,6 +827,37 @@ function changeMysql(s, select) {
     }, '');
 }
 
+const runImport = (key) => act('*', null, () => invoke('import_database', { name: key }), (ok) => (ok ? `Imported into ${dbLabel(key)}` : 'Import cancelled')).then(loadDbs);
+
+// Import a .sql file into a database, on the version picked here.
+function openImport(key) {
+  const on = dbVersions().filter((v) => v.enabled);
+  if (on.length < 2) return runImport(key);
+  const name = key.includes(':') ? key.split(':')[1] : key;
+  const from = key.includes(':') ? key.split(':')[0] : '8.4';
+  const site = (S.dbs || []).find((d) => d.name === name && d.site);
+  const note = (v) => {
+    const there = (S.dbs || []).find((d) => d.name === name && (d.mysql || '8.4') === v);
+    const lines = [there && there.tables ? `Tables in the file replace those with the same name in ${name} on MySQL ${v}.` : `${name} is created on MySQL ${v}.`];
+    if (site && site.mysql !== v) lines.push(`${site.site} uses MySQL ${site.mysql}. Move it to ${v} to use this copy.`);
+    else if (v !== '8.4' && !dbVersion(v).sites.length) lines.push(`No site uses MySQL ${v} yet, so after a restart this database is listed only once a site does.`);
+    return lines.join(' ');
+  };
+  const root = $('#modal-root');
+  root.innerHTML = `<div class="scrim" data-close></div>
+  <div class="modal" role="dialog" aria-label="Import a .sql file"><h2>Import into ${esc(name)}</h2>
+    <div class="f"><label for="i-ver">MySQL version</label><select id="i-ver">${on.map((v) => `<option value="${v.id}" ${v.id === from ? 'selected' : ''}>${v.id} · port ${v.port}</option>`).join('')}</select>
+      <div class="hint" id="i-note">${esc(note(from))}</div></div>
+    <div class="acts"><button class="btn ghost" data-close>Cancel</button><button class="btn" id="i-go">Choose file…</button></div></div>`;
+  root.onclick = (e) => { if (e.target.closest('[data-close]')) root.innerHTML = ''; };
+  $('#i-ver', root).onchange = (e) => { $('#i-note', root).textContent = note(e.target.value); };
+  $('#i-go', root).onclick = () => {
+    const v = $('#i-ver', root).value;
+    root.innerHTML = '';
+    runImport(v === '8.4' ? name : `${v}:${name}`);
+  };
+}
+
 // The site's own database first, then every other database on its server.
 function dbOptions(s) {
   const here = (S.dbs || []).filter((d) => (d.mysql || '8.4') === (s.mysql || '8.4'));
@@ -1171,7 +1227,7 @@ function onDocClick(e) {
   const dbx = get('data-dbexport');
   if (dbx) return act('*', `Exporting ${dbLabel(dbx)}…`, () => invoke('export_databases', { names: [dbx] }), (p) => `Saved in ${tilde(p)}`);
   const dbi = get('data-dbimport');
-  if (dbi) return act('*', null, () => invoke('import_database', { name: dbi }), (ok) => (ok ? `Imported into ${dbLabel(dbi)}` : 'Import cancelled')).then(loadDbs);
+  if (dbi) return openImport(dbi);
   const dbd = get('data-dbdrop');
   if (dbd) {
     const d = dbOnKey(dbd);

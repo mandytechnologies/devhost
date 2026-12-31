@@ -67,9 +67,9 @@
     choose_folder: async () => '/Users/abdul/Sites/new-client',
     choose_mamp_conf: async () => null,
     mamp_databases: async () => { await wait(700); return [
-      { name: 'achs', tables: 24, mb: 48.2, status: 'ready to copy', ok: true, changes: true },
-      { name: 'bankw', tables: 61, mb: 215.4, status: 'ready to copy', ok: true, changes: true },
-      { name: 'blog', tables: 12, mb: 3.1, status: 'already in DevHost (12 tables), left as it is', ok: true, changes: false },
+      { name: 'achs', tables: 24, mb: 48.2, status: 'ready to copy', ok: true, changes: true, have: {}, site: 'avc', version: '8.4' },
+      { name: 'bankw', tables: 61, mb: 215.4, status: 'ready to copy', ok: true, changes: true, have: {}, site: 'shop-demo', version: '5.7' },
+      { name: 'blog', tables: 12, mb: 3.1, status: 'already in DevHost (12 tables), left as it is', ok: true, changes: false, have: { '8.4': 12 }, site: null, version: '8.4' },
     ]; },
     copy_mamp_database: async ({ name }) => { await wait(900); return { name, tables: name === 'achs' ? 24 : 61, mb: name === 'achs' ? 48.2 : 215.4, status: 'copied', ok: true, changes: true }; },
     import_mamp: async ({ apply, skip }) => { await wait(900); return [

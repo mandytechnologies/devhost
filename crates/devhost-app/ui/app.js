@@ -807,6 +807,22 @@ function drawPanel(s) {
   if (!S.dbs && !S.dbErr) loadDbs();
 }
 
+// Shown on Apple Silicon Macs until MySQL 5.7 has been set up.
+const ROSETTA_COMMAND = 'softwareupdate --install-rosetta --agree-to-license';
+function rosettaNotice() {
+  const v = dbVersion('5.7');
+  if (v.rosetta !== true && v.rosetta !== false) return '';
+  if (v.rosetta) return `<div class="card note"><h3>Rosetta is installed</h3><p>This Mac is ready for MySQL 5.7. ${v.enabled ? 'Move a site to 5.7, or press Start services, to finish setting it up.' : 'Switch MySQL 5.7 on to set it up.'}</p></div>`;
+  return `<div class="card note" role="alert"><h3>MySQL 5.7 needs Rosetta on this Mac</h3>
+    <p>This Mac has an Apple chip and MySQL 5.7 is an Intel program. Rosetta is Apple's free tool that runs it. MySQL 8.0 and 8.4 do not need it.</p>
+    <ol><li>Open <b>Terminal</b> (press Command and Space, type Terminal, press Return).</li>
+      <li>Copy this command, paste it into Terminal and press Return:
+        <div class="cmd"><code>${ROSETTA_COMMAND}</code><button class="btn ghost sm" data-copyrosetta>Copy</button></div></li>
+      <li>If it asks for your Mac password, type it and press Return. Nothing shows while you type.</li>
+      <li>Wait until it says Rosetta was installed, then press <b>Check again</b>.</li></ol>
+    <button class="btn" data-rosettacheck>Check again</button></div>`;
+}
+
 function mysqlPick(s, busy) {
   const current = s.mysql || '8.4';
   const list = dbVersions().filter((v) => v.enabled || v.id === current);
@@ -1102,6 +1118,7 @@ function pageMysql() {
   return headHtml('MySQL', 'Each version runs on its own port, with its own databases.') + `<div class="scroll"><div class="body">
     <div class="sec">Versions</div>
     ${dbVersions().map(versionRow).join('')}
+    ${rosettaNotice()}
     <div class="sec">Settings for all versions</div>
     <label class="line"><input type="checkbox" data-mysqlenable ${c.mysql_enabled ? 'checked' : ''}><div class="grow"><div class="t">Include MySQL server when starting services</div><div class="s">Turn off for sites that need no database. A running MySQL is stopped.</div></div></label>
     <div class="card"><h3>Password of the database user "root"</h3>
@@ -1190,6 +1207,8 @@ function onDocClick(e) {
     render();
     return done.then(loadCfg);
   }
+  if (t.closest('[data-copyrosetta]')) return navigator.clipboard.writeText(ROSETTA_COMMAND).then(() => toast('Command copied')).catch(() => toast('Select the command and press Command C', true));
+  if (t.closest('[data-rosettacheck]')) return loadCfg().then(() => toast(dbVersion('5.7').rosetta === false ? 'Rosetta is not installed yet' : 'Rosetta is installed', dbVersion('5.7').rosetta === false));
   if (t.matches('[data-mysqlenable]')) return invoke('set_mysql_enabled', { on: t.checked }).then(cfgDone(t.checked ? 'MySQL will start with the services' : 'MySQL is left out of the services')).catch(cfgFail);
   if (t.matches('[data-mysqlnet]')) return invoke('set_mysql_network', { on: t.checked }).then(cfgDone(t.checked ? 'MySQL accepts network connections' : 'MySQL accepts only this Mac')).catch(cfgFail);
   const dbt = get('data-dbtool'); if (dbt) return invoke('open_db_tool', { name: dbt }).catch((x) => toast(String(x), true));

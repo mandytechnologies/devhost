@@ -207,6 +207,9 @@ fn ensure_db(paths: &Paths, r: &Runner, v: Db) -> Result<()> {
     if skip_db() {
         return Ok(());
     }
+    if !r.dry_run {
+        crate::mysql::check_can_run(v)?;
+    }
     let label = format!("The MySQL {} server", v.id());
     let mysqld = v.bin(paths, "mysqld");
     let basedir = v.component().dir(paths);
@@ -1499,6 +1502,9 @@ pub fn set_site_mysql(paths: &Paths, r: &Runner, name: &str, version: &str) -> R
     }
     let mut note = format!("{name} now uses MySQL {}", to.id());
     if !skip_db() {
+        if !r.dry_run {
+            crate::mysql::check_can_run(to)?;
+        }
         components::ensure(paths, r, &[to.component()])?;
         ensure_db(paths, r, to)?;
         note = format!("{note}. {}", copy_between(paths, r, from, to, &cfg.db_name())?);
@@ -1560,6 +1566,9 @@ pub fn set_mysql_version(paths: &Paths, r: &Runner, version: &str, on: bool) -> 
         bail!("MySQL 8.4 is the default and stays on");
     }
     if on {
+        if !r.dry_run {
+            crate::mysql::check_can_run(v)?;
+        }
         components::ensure(paths, r, &[v.component()])?;
         enable_db(paths, r, v)?;
         // Start it now if the other services are running.
@@ -1588,6 +1597,8 @@ pub struct DbVersion {
     pub running: bool,
     /// Sites that use this version.
     pub sites: Vec<String>,
+    /// Set while Apple Silicon needs a notice about Rosetta: is Rosetta installed.
+    pub rosetta: Option<bool>,
 }
 
 pub fn mysql_versions(paths: &Paths) -> Vec<DbVersion> {
@@ -1602,6 +1613,7 @@ pub fn mysql_versions(paths: &Paths) -> Vec<DbVersion> {
             installed: v.component().installed(paths),
             running: proc::is_running(paths, v.proc()),
             sites: reg.sites.values().filter(|e| e.mysql == v.id()).map(|e| e.name.clone()).collect(),
+            rosetta: crate::mysql::rosetta_notice(v, paths),
         })
         .collect()
 }

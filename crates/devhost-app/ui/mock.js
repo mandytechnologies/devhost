@@ -31,7 +31,7 @@
   sites[2].mysql = '5.7';
   const versions = () => [['8.4', cfg.mysql_port], ['8.0', 3310], ['5.7', 3309]].map(([id, port]) => {
     const used = sites.filter((s) => (s.mysql || '8.4') === id).map((s) => s.name);
-    return { id, port, enabled: dbOn[id], installed: id !== '8.0', running: dbOn[id] && state.on && (id === '8.4' || used.length > 0), sites: used };
+    return { id, port, rosetta: params.get('rosetta') && id === '5.7' ? params.get('rosetta') === 'yes' : null, enabled: dbOn[id], installed: id !== '8.0', running: dbOn[id] && state.on && (id === '8.4' || used.length > 0), sites: used };
   });
   let dlBytes = 0;
   let mockDl = null;

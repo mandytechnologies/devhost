@@ -105,6 +105,47 @@ impl Db {
     }
 }
 
+/// MySQL 5.7 exists only as an Intel program. An Apple Silicon Mac runs it through Rosetta.
+pub const ROSETTA_COMMAND: &str = "softwareupdate --install-rosetta --agree-to-license";
+
+/// True on an Apple Silicon Mac, also when DevHost itself runs as an Intel program.
+pub fn apple_silicon() -> bool {
+    static ANSWER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ANSWER.get_or_init(|| {
+        cfg!(target_os = "macos")
+            && std::process::Command::new("/usr/sbin/sysctl")
+                .args(["-n", "hw.optional.arm64"])
+                .output()
+                .map(|o| o.stdout.starts_with(b"1"))
+                .unwrap_or(false)
+    })
+}
+
+/// Asked each time, so that installing Rosetta is noticed without restarting DevHost.
+pub fn rosetta_installed() -> bool {
+    std::process::Command::new("/usr/bin/arch")
+        .args(["-x86_64", "/usr/bin/true"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// For the notice on the MySQL page: `None` when there is nothing to say (not 5.7, an Intel
+/// Mac, or 5.7 already set up), otherwise whether Rosetta is there.
+pub fn rosetta_notice(v: Db, paths: &Paths) -> Option<bool> {
+    (v == Db::V57 && apple_silicon() && !v.marker(paths).exists()).then(rosetta_installed)
+}
+
+/// Stop early, with the fix, instead of failing later with "Bad CPU type".
+pub fn check_can_run(v: Db) -> anyhow::Result<()> {
+    if v == Db::V57 && apple_silicon() && !rosetta_installed() {
+        anyhow::bail!("MySQL 5.7 needs Rosetta on this Mac. Open Terminal, run `{ROSETTA_COMMAND}`, then try again. The steps are also on the MySQL page");
+    }
+    Ok(())
+}
+
 /// MySQL 5.7 does not know the collations that 8.x uses by default. Write a copy of a dump
 /// with names 5.7 understands. Rows (`INSERT` lines) are copied byte for byte: changing text
 /// inside them would damage content such as PHP serialised data.

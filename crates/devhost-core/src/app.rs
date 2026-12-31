@@ -1,6 +1,7 @@
 //! Helpers used by the desktop app: things a terminal user does by hand, such
 //! as picking a folder, opening a page or reading logs.
 
+use crate::mysql::Db;
 use crate::components::{self, ComponentStatus, Progress};
 use crate::config::SUPPORTED_PHP;
 use crate::engine;
@@ -22,6 +23,8 @@ pub struct Services {
     /// At least one PHP version is running.
     pub php: bool,
     pub db: bool,
+    /// Each MySQL version: is it running.
+    pub dbs: std::collections::BTreeMap<String, bool>,
     pub mail: bool,
     /// The mail catcher is switched on (it can be running or not).
     pub mail_enabled: bool,
@@ -89,7 +92,12 @@ pub fn services(paths: &Paths) -> Services {
     Services {
         web: proc::is_running(paths, "apache"),
         php,
-        db: proc::is_running(paths, "mysql"),
+        db: {
+            // "Database is up" means every version that the sites use is up.
+            let reg = crate::registry::Registry::load(paths).unwrap_or_default();
+            engine::used_dbs(&reg).into_iter().all(|v| proc::is_running(paths, v.proc()))
+        },
+        dbs: engine::running_dbs(paths),
         mail: proc::is_running(paths, "mailpit"),
         mail_enabled: engine::mail_enabled(paths),
         search: proc::is_running(paths, "search") || proc::is_running(paths, "search7"),
@@ -221,7 +229,7 @@ pub fn site_logs(paths: &Paths, name: &str) -> Result<String> {
         ("web server".to_string(), paths.apache_error_log(&engine::apache_settings(paths))),
         (format!("PHP {} errors", cfg.php), paths.log_file(&format!("php-{}-errors", cfg.php))),
         (format!("PHP {} server", cfg.php), paths.log_file(&format!("php-{}", cfg.php))),
-        ("database".to_string(), paths.log_file("mysql-error")),
+        (format!("MySQL {}", cfg.mysql), crate::mysql::Db::parse(&cfg.mysql).unwrap_or(crate::mysql::Db::V84).error_log(paths)),
     ] {
         let t = tail(&file, 80);
         if !t.trim().is_empty() {
@@ -232,6 +240,14 @@ pub fn site_logs(paths: &Paths, name: &str) -> Result<String> {
         return Ok("No log output yet. Start the site and load a page.".into());
     }
     Ok(all)
+}
+
+/// The window names a database on another version as "5.7:name"; a bare name is on 8.4.
+pub fn db_key(key: &str) -> (Db, &str) {
+    match key.split_once(':').and_then(|(v, name)| Db::parse(v).map(|v| (v, name))) {
+        Some(found) => found,
+        None => (Db::V84, key),
+    }
 }
 
 /// Where database exports go: the Downloads folder.
@@ -252,7 +268,8 @@ pub fn export_db(paths: &Paths, r: &Runner, name: &str) -> Result<PathBuf> {
 /// Export one database (by name) to ~/Downloads and return the file.
 pub fn export_db_named(paths: &Paths, r: &Runner, db: &str) -> Result<PathBuf> {
     let file = export_path(db)?;
-    engine::db_export_from(paths, r, db, &file)?;
+    let (v, db) = db_key(db);
+    engine::db_export_from(paths, r, v, db, &file)?;
     Ok(file)
 }
 
@@ -270,7 +287,9 @@ pub fn export_dbs(paths: &Paths, r: &Runner, names: &[String]) -> Result<PathBuf
     fs::create_dir_all(&dir)?;
     let mut failed = Vec::new();
     for db in names {
-        if let Err(e) = engine::db_export_from(paths, r, db, &dir.join(format!("{db}.sql"))) {
+        let (v, name) = db_key(db);
+        let file = if v == Db::V84 { format!("{name}.sql") } else { format!("{name}-mysql-{}.sql", v.id()) };
+        if let Err(e) = engine::db_export_from(paths, r, v, name, &dir.join(file)) {
             failed.push(format!("{db}: {e:#}"));
         }
     }

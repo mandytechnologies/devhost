@@ -8,6 +8,7 @@ pub mod config;
 pub mod engine;
 pub mod hosts;
 pub mod mamp;
+pub mod mysql;
 pub mod paths;
 pub mod proc;
 pub mod registry;

@@ -324,7 +324,8 @@ pub struct DbCopy {
 /// MAMP's databases, and which of them DevHost does not have yet.
 pub fn list_with(paths: &Paths, r: &Runner, server: &MampServer) -> Result<Vec<DbCopy>> {
     // Fails with a clear message when DevHost's MySQL is not running.
-    let mine = engine::list_databases(paths, r)?;
+    // MAMP databases are copied into MySQL 8.4, so only that server counts.
+    let mine: Vec<_> = engine::list_databases(paths, r)?.into_iter().filter(|d| d.mysql == "8.4").collect();
     let skip = NOT_COPIED.map(|d| format!("'{d}'")).join(",");
     let text = server.query(r, &format!(
         "SELECT s.schema_name, COUNT(t.table_name), COALESCE(ROUND(SUM(t.data_length + t.index_length) / 1048576, 1), 0) \
@@ -406,9 +407,9 @@ pub fn copy_with(paths: &Paths, r: &Runner, server: &MampServer, name: &str, out
     r.run_to_file_env(&dump, &refs, &server.env(), &raw).context("could not export it from MAMP")?;
     clean_dump(&raw, &file)?;
     fs::remove_file(&raw)?;
-    if let Err(e) = engine::db_import_to(paths, r, name, &file) {
+    if let Err(e) = engine::db_import_to(paths, r, crate::mysql::Db::V84, name, &file) {
         // It was empty before, so remove the half-copied tables to allow another try.
-        let _ = engine::drop_database(paths, r, name);
+        let _ = engine::drop_database(paths, r, crate::mysql::Db::V84, name);
         return Err(e);
     }
     db.status = "copied".into();

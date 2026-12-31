@@ -118,6 +118,7 @@ struct AddSiteArgs {
     https: bool,
     #[serde(default)]
     database: Option<String>,
+    mysql: Option<String>,
 }
 
 #[tauri::command]
@@ -133,6 +134,7 @@ async fn add_site(args: AddSiteArgs) -> Result<SiteStatus, String> {
             docroot: args.docroot,
             https: args.https,
             database: args.database,
+            mysql: args.mysql,
         };
         let (cfg, _) = engine::init_site(&new, false)?;
         engine::start_site(&paths, &runner(), &PathBuf::from(&args.folder))?;
@@ -148,6 +150,24 @@ async fn update_site(name: String, folder: Option<String>, domain: Option<String
         let paths = Paths::discover()?;
         engine::update_site(&paths, &runner(), &name, folder.as_deref().map(std::path::Path::new), domain.as_deref())?;
         status_of(&paths, &name)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn set_site_mysql(name: String, version: String) -> Result<String, String> {
+    blocking(move || {
+        let _g = lock();
+        engine::set_site_mysql(&Paths::discover()?, &runner(), &name, &version)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn set_mysql_version(version: String, on: bool) -> Result<(), String> {
+    blocking(move || {
+        let _g = lock();
+        engine::set_mysql_version(&Paths::discover()?, &runner(), &version, on)
     })
     .await
 }
@@ -516,7 +536,8 @@ async fn import_database(name: String) -> Result<bool, String> {
             return Ok(false);
         };
         let _g = lock();
-        engine::db_import_to(&Paths::discover()?, &runner(), &name, &PathBuf::from(file))?;
+        let (v, db) = app::db_key(&name);
+        engine::db_import_to(&Paths::discover()?, &runner(), v, db, &PathBuf::from(file))?;
         Ok(true)
     })
     .await
@@ -526,7 +547,8 @@ async fn import_database(name: String) -> Result<bool, String> {
 async fn drop_database(name: String) -> Result<(), String> {
     blocking(move || {
         let _g = lock();
-        engine::drop_database(&Paths::discover()?, &runner(), &name)
+        let (v, db) = app::db_key(&name);
+        engine::drop_database(&Paths::discover()?, &runner(), v, db)
     })
     .await
 }
@@ -892,6 +914,8 @@ fn main() {
             copy_mamp_database,
             add_site,
             update_site,
+            set_site_mysql,
+            set_mysql_version,
             remove_site,
             set_php,
             start_services,

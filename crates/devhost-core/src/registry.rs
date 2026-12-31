@@ -18,12 +18,19 @@ pub struct SiteEntry {
     /// Extra addresses (aliases) of the site.
     #[serde(default)]
     pub aliases: Vec<String>,
+    /// MySQL version the site uses.
+    #[serde(default = "default_mysql")]
+    pub mysql: String,
     /// The site uses the search engine.
     #[serde(default)]
     pub search: bool,
     /// "elasticsearch" or "opensearch".
     #[serde(default = "default_engine")]
     pub search_engine: String,
+}
+
+fn default_mysql() -> String {
+    crate::mysql::DEFAULT_VERSION.to_string()
 }
 
 fn default_engine() -> String {
@@ -88,6 +95,7 @@ impl Registry {
                 php: cfg.php.clone(),
                 https: cfg.https,
                 aliases: cfg.aliases.clone(),
+                mysql: cfg.mysql.clone(),
                 search: cfg.search,
                 search_engine: cfg.search_engine.clone(),
             },

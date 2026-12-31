@@ -88,13 +88,13 @@ function track(btn, work) {
 }
 new MutationObserver(() => { if (loadingKeys.size) paintLoading(); }).observe(document.body, { childList: true, subtree: true });
 
-function confirmBox(title, text, okLabel, onOk) {
+function confirmBox(title, text, okLabel, onOk, okClass = 'danger') {
   const opener = lastBtn;
   const root = $('#modal-root');
   root.innerHTML = `<div class="scrim" data-close></div>
     <div class="modal" role="dialog" aria-label="${esc(title)}"><h2>${esc(title)}</h2>
     <p style="margin:0 0 18px;color:var(--soft);line-height:1.5">${esc(text)}</p>
-    <div class="acts"><button class="btn ghost" data-close>Cancel</button><button class="btn danger" id="ok">${esc(okLabel)}</button></div></div>`;
+    <div class="acts"><button class="btn ghost" data-close>Cancel</button><button class="btn ${okClass}" id="ok">${esc(okLabel)}</button></div></div>`;
   root.onclick = (e) => { if (e.target.closest('[data-close]')) root.innerHTML = ''; };
   $('#ok', root).onclick = () => { root.innerHTML = ''; track(opener, Promise.resolve(onOk())); };
 }
@@ -164,6 +164,17 @@ async function loadChecks() {
   try { S.checks = await invoke('doctor'); } catch (e) { toast(String(e), true); }
   if (S.page === 'services') render();
 }
+
+// ---------- MySQL versions ----------
+
+const dbVersions = () => (S.cfg && S.cfg.mysql_versions) || [{ id: '8.4', port: (S.cfg && S.cfg.mysql_port) || 3306, enabled: true, installed: true, running: !!S.services.db, sites: [] }];
+const dbVersion = (id) => dbVersions().find((v) => v.id === id) || { id, port: '', enabled: false, running: false, sites: [] };
+// Versions other than 8.4 that at least one site uses.
+const extraVersions = () => dbVersions().filter((v) => v.id !== '8.4' && v.sites.length);
+// A database on 8.4 is named by itself; one on another version as "5.7:name".
+const dbKey = (d) => ((d.mysql || '8.4') === '8.4' ? d.name : `${d.mysql}:${d.name}`);
+const dbLabel = (key) => (key.includes(':') ? `${key.split(':')[1]} (MySQL ${key.split(':')[0]})` : key);
+const dbOnKey = (key) => (S.dbs || []).find((d) => dbKey(d) === key);
 
 // ---------- shell ----------
 
@@ -318,7 +329,7 @@ function mampDbSection() {
   return `<div class="line"><div class="grow"><div class="t">Import databases from MAMP</div><div class="s">Copies the tables and content. Start MySQL in MAMP, and press Start services in DevHost first. Databases that already have tables in DevHost are left as they are.</div></div>
       <label class="s" for="mamp-pass">MAMP password</label><input id="mamp-pass" type="password" value="${esc(m.pass)}" style="width:110px" ${m.busy ? 'disabled' : ''}>
       <button class="btn" data-mamp="dbfind" ${m.busy ? 'disabled' : ''}>${m.list ? 'Read again' : 'Find databases'}</button></div>
-    ${m.busy ? `<div class="card" role="status"><div class="t" style="font-weight:600">${esc(m.busy)}</div><div class="bar ind" aria-hidden="true"><span></span></div></div>` : ''}
+    ${m.busy ? `<div class="card" role="status"><div class="t" style="font-weight:600">${esc(m.busy)}</div><div class="pbar ind" aria-hidden="true"><span></span></div></div>` : ''}
     ${m.error ? `<div class="card" role="alert"><p>${esc(m.error)}</p></div>` : ''}
     ${mampAll('db', list.filter((d) => d.changes).map((d) => d.name), !!m.busy)}
     ${rows}
@@ -560,7 +571,7 @@ function barHtml() {
   const v = S.services;
   const dot = (on, name, note) => `<div class="svc"><span class="d ${on ? 'on' : ''}"></span><b>${name}</b><span>${note}</span></div>`;
   const anyBusy = Object.keys(S.busy).length || S.pending;
-  return `${dot(v.web, 'Web server', `:${S.cfg ? S.cfg.http_port : 80} :${S.cfg ? S.cfg.https_port : 443}`)}${dot(v.php, 'PHP', 'FastCGI')}${dot(v.db, 'MySQL 8.4', `:${S.cfg ? S.cfg.mysql_port : 3306}`)}${dot(v.mail, 'Mailpit', ':8025')}
+  return `${dot(v.web, 'Web server', `:${S.cfg ? S.cfg.http_port : 80} :${S.cfg ? S.cfg.https_port : 443}`)}${dot(v.php, 'PHP', 'FastCGI')}${dot(v.dbs ? v.dbs['8.4'] : v.db, 'MySQL 8.4', `:${S.cfg ? S.cfg.mysql_port : 3306}`)}${extraVersions().map((x) => dot(x.running, x.id, `:${x.port}`)).join('')}${dot(v.mail, 'Mailpit', ':8025')}
     <div style="flex:1;color:var(--muted)">${anyBusy && !v.ready ? 'The first start downloads programs and can take a few minutes.' : ''}</div>
 `;
 }
@@ -589,7 +600,7 @@ function pageSites() {
 // ---------- add site ----------
 
 function openAdd() {
-  const f = { folder: '', name: '', domain: '', php: '8.3', docroot: '', https: true, database: '', nameTouched: false, domainTouched: false };
+  const f = { folder: '', name: '', domain: '', php: '8.3', docroot: '', https: true, database: '', mysql: '8.4', nameTouched: false, domainTouched: false };
   const root = $('#modal-root');
   root.innerHTML = `<div class="scrim" data-close></div>
   <div class="modal" role="dialog" aria-label="Add a site"><h2>Add a site</h2>
@@ -599,7 +610,8 @@ function openAdd() {
     <div class="f"><label>Local address</label><input class="field" id="a-domain" placeholder="my-site.local" autocomplete="off" spellcheck="false"></div></div>
     <div class="two"><div class="f"><label>PHP version</label><select id="a-php">${S.php.map((v) => `<option ${v === f.php ? 'selected' : ''}>${v}</option>`).join('')}</select></div>
     <div class="f"><label>Public folder <span style="font-weight:400;color:var(--muted)">(optional)</span></label><input class="field" id="a-docroot" placeholder="public" autocomplete="off" spellcheck="false"></div></div>
-    <div class="f"><label>Database <span style="font-weight:400;color:var(--muted)">(optional)</span></label><select id="a-db"><option value="">New database (named after the site)</option><option value="+">New database with my own name…</option>${(S.dbs || []).filter((d) => /^[A-Za-z0-9_]+$/.test(d.name)).map((d) => `<option value="${esc(d.name)}">${esc(d.name)}${d.site ? ' (used by ' + esc(d.site) + ')' : ''}</option>`).join('')}</select>
+    ${dbVersions().filter((v) => v.enabled).length > 1 ? `<div class="f"><label>MySQL version</label><select id="a-mysql">${dbVersions().filter((v) => v.enabled).map((v) => `<option value="${v.id}">${v.id}${v.id === '8.4' ? ' (default)' : ''} · port ${v.port}</option>`).join('')}</select></div>` : ''}
+    <div class="f"><label>Database <span style="font-weight:400;color:var(--muted)">(optional)</span></label><select id="a-db"><option value="">New database (named after the site)</option><option value="+">New database with my own name…</option>${(S.dbs || []).filter((d) => /^[A-Za-z0-9_]+$/.test(d.name) && (d.mysql || '8.4') === '8.4').map((d) => `<option value="${esc(d.name)}">${esc(d.name)}${d.site ? ' (used by ' + esc(d.site) + ')' : ''}</option>`).join('')}</select>
       <input class="field mono" id="a-dbname" aria-label="Database name" placeholder="my_database" autocapitalize="off" autocomplete="off" spellcheck="false" hidden>
       <div class="hint">Leave the first choice to create one automatically, or name your own, or pick one you already have.</div></div>
     <div class="f"><div class="toggle-row"><button class="switch on" id="a-https" role="switch" aria-checked="true" aria-label="Use HTTPS"></button><span>Use trusted HTTPS</span></div>
@@ -612,7 +624,7 @@ function openAdd() {
     const sel = q('#a-db');
     if (!sel || !S.dbs) return;
     const keep = sel.value;
-    sel.innerHTML = '<option value="">New database (named after the site)</option><option value="+">New database with my own name…</option>' + S.dbs.filter((d) => /^[A-Za-z0-9_]+$/.test(d.name)).map((d) => `<option value="${esc(d.name)}">${esc(d.name)}${d.site ? ' (used by ' + esc(d.site) + ')' : ''}</option>`).join('');
+    sel.innerHTML = '<option value="">New database (named after the site)</option><option value="+">New database with my own name…</option>' + S.dbs.filter((d) => /^[A-Za-z0-9_]+$/.test(d.name) && (d.mysql || '8.4') === f.mysql).map((d) => `<option value="${esc(d.name)}">${esc(d.name)}${d.site ? ' (used by ' + esc(d.site) + ')' : ''}</option>`).join('');
     sel.value = keep;
   };
   if (!S.dbs) invoke('list_databases').then((d) => { S.dbs = d; fillDbs(); }).catch(() => {});
@@ -633,6 +645,12 @@ function openAdd() {
   };
   q('#a-domain').oninput = (e) => { f.domainTouched = true; f.domain = e.target.value.trim(); };
   q('#a-php').onchange = (e) => { f.php = e.target.value; };
+  if (q('#a-mysql')) q('#a-mysql').onchange = (e) => {
+    f.mysql = e.target.value;
+    // Databases belong to one version, so the list changes with it.
+    fillDbs();
+    if (!q('#a-db').value) { f.database = ''; q('#a-db').value = ''; q('#a-dbname').hidden = true; }
+  };
   q('#a-db').onchange = (e) => {
     f.database = e.target.value;
     q('#a-dbname').hidden = f.database !== '+';
@@ -653,7 +671,7 @@ function openAdd() {
     S.pending = { name, folder: f.folder, php: f.php, url: `${f.https ? 'https' : 'http'}://${domain}` };
     S.page = 'sites'; render();
     try {
-      await invoke('add_site', { args: { folder: f.folder, name, domain, php: f.php, docroot: f.docroot || '.', https: f.https, database: database || null } });
+      await invoke('add_site', { args: { folder: f.folder, name, domain, php: f.php, docroot: f.docroot || '.', https: f.https, database: database || null, mysql: f.mysql === '8.4' ? null : f.mysql } });
       toast(`${name} is running at ${S.pending.url}`);
     } catch (e) { toast(String(e), true); }
     S.pending = null;
@@ -699,7 +717,7 @@ const siteByName = (n) => S.sites.find((s) => s.name === n);
 
 function syncPanel() {
   const s = S.panel && siteByName(S.panel);
-  const sig = s ? [s.domain, s.folder, s.running, s.php, s.https, siteBusy(s.name), !!s.search, s.database, s.search_engine, (s.aliases || []).join(',')].join('|') : 'none';
+  const sig = s ? [s.domain, s.folder, s.running, s.php, s.https, siteBusy(s.name), !!s.search, s.database, s.search_engine, (s.aliases || []).join(','), s.mysql, dbVersions().map((v) => `${v.id}${v.enabled}${v.running}${v.port}`).join()].join('|') : 'none';
   if (sig === panelSig) return;
   panelSig = sig;
   if (!s) { $('#panel-root').innerHTML = ''; panelShown = ''; return; }
@@ -726,6 +744,7 @@ function drawPanel(s) {
       <div class="k">Folder</div><div class="v mono" style="font-size:12px">${esc(tilde(s.folder))} <button class="btn ghost sm kvedit" data-editsite="${esc(s.name)}" aria-label="Edit folder" ${busy ? 'disabled' : ''}>Edit</button></div>
       <div class="k">PHP</div><div class="v"><select id="p-php" ${busy ? 'disabled' : ''}>${S.php.map((v) => `<option ${v === s.php ? 'selected' : ''}>${v}</option>`).join('')}</select></div>
       <div class="k">HTTPS</div><div class="v">${s.https ? 'Trusted certificate' : 'Off'}</div>
+      <div class="k">MySQL</div><div class="v">${mysqlPick(s, busy)}</div>
       <div class="k">Database</div><div class="v"><select id="p-db" ${busy ? 'disabled' : ''}>${dbOptions(s)}</select></div>
     </div>
     <div class="sec">Aliases</div>
@@ -749,6 +768,8 @@ function drawPanel(s) {
   </aside>`;
   const sel = $('#p-php', root);
   if (sel) sel.onchange = (e) => changePhp(s.name, e.target.value);
+  const msel = $('#p-mysql-ver', root);
+  if (msel) msel.onchange = (e) => changeMysql(s, e.target);
   const dsel = $('#p-db', root);
   if (dsel) dsel.onchange = (e) => changeDb(s.name, e.target.value);
   if (again) {
@@ -760,11 +781,32 @@ function drawPanel(s) {
   if (!S.dbs && !S.dbErr) loadDbs();
 }
 
-// The site's own database first, then every other database on the server.
+function mysqlPick(s, busy) {
+  const current = s.mysql || '8.4';
+  const list = dbVersions().filter((v) => v.enabled || v.id === current);
+  const v = dbVersion(current);
+  const note = list.length < 2 ? 'Switch on 8.0 or 5.7 on the MySQL page' : `Port ${v.port} · ${v.running ? 'running' : 'stopped'}${current === '8.4' ? '' : `. A config that uses 127.0.0.1 needs :${v.port}`}`;
+  return `<select id="p-mysql-ver" ${busy ? 'disabled' : ''}>${list.map((x) => `<option ${x.id === current ? 'selected' : ''}>${x.id}</option>`).join('')}</select>
+    <div style="color:var(--muted);font-size:12px;margin-top:4px">${esc(note)}</div>`;
+}
+
+function changeMysql(s, select) {
+  const to = select.value, from = s.mysql || '8.4';
+  select.value = from; // stays as it is until confirmed
+  confirmBox(`Move ${s.name} to MySQL ${to}?`,
+    `DevHost copies the database ${s.database} from MySQL ${from} to ${to} and keeps the old copy. If ${to} already has its own copy, that one is used, without the changes made since. If your config uses 127.0.0.1, set the port to ${dbVersion(to).port}.`,
+    'Move', async () => {
+      await act(s.name, `Moving to MySQL ${to}…`, () => invoke('set_site_mysql', { name: s.name, version: to }), (note) => note);
+      loadDbs();
+    }, '');
+}
+
+// The site's own database first, then every other database on its server.
 function dbOptions(s) {
-  const names = (S.dbs || []).map((d) => d.name).filter((n) => /^[A-Za-z0-9_]+$/.test(n));
+  const here = (S.dbs || []).filter((d) => (d.mysql || '8.4') === (s.mysql || '8.4'));
+  const names = here.map((d) => d.name).filter((n) => /^[A-Za-z0-9_]+$/.test(n));
   if (!names.includes(s.database)) names.unshift(s.database);
-  return names.map((n) => `<option value="${esc(n)}" ${n === s.database ? 'selected' : ''}>${esc(n)}${(S.dbs || []).some((d) => d.name === n) ? '' : ' (new)'}</option>`).join('');
+  return names.map((n) => `<option value="${esc(n)}" ${n === s.database ? 'selected' : ''}>${esc(n)}${here.some((d) => d.name === n) ? '' : ' (new)'}</option>`).join('');
 }
 
 function changeDb(name, database) {
@@ -798,7 +840,8 @@ function pageServices() {
     <div class="scroll"><div class="body">
       ${svc(v.web, 'Web server (Apache)', 'Apache serves each address on ports 80 and 443 with trusted HTTPS, and reads .htaccess')}
       ${svc(v.php, 'PHP', 'One PHP process per version in use, started only when a site needs it')}
-      ${svc(v.db, 'MySQL 8.4', 'One shared database server, one database per site')}
+      ${svc(v.dbs ? v.dbs['8.4'] : v.db, 'MySQL 8.4', 'The default database server, one database per site')}
+      ${extraVersions().map((x) => svc(x.running, `MySQL ${x.id}`, `Port ${x.port}, used by ${esc(x.sites.join(', '))}`)).join('')}
       ${svc(v.mail, 'Mailpit', v.mail_enabled === false ? 'Switched off. Outgoing mail is discarded (turn it on from the Mail catcher page)' : 'Catches every email your sites send, so nothing leaves your Mac')}
       <div class="sec">Programs</div>${programs}
       <div class="sec">Setup checks</div>${checks}
@@ -807,7 +850,7 @@ function pageServices() {
 
 async function loadDbs() {
   try { S.dbs = await invoke('list_databases'); S.dbErr = ''; } catch (e) { S.dbs = null; S.dbErr = String(e); }
-  S.dbSel = S.dbSel.filter((n) => (S.dbs || []).some((d) => d.name === n));
+  S.dbSel = S.dbSel.filter((n) => dbOnKey(n));
   if (S.page === 'databases') render();
   syncPanel();
 }
@@ -820,13 +863,15 @@ const dbShown = () => {
 function dbRowsHtml() {
   const list = dbShown();
   if (!list.length) return '<div class="card"><p>No databases match.</p></div>';
-  return list.map((d) => `<div class="line"><input type="checkbox" data-dbsel="${esc(d.name)}" aria-label="Select ${esc(d.name)}" ${S.dbSel.includes(d.name) ? 'checked' : ''}>
-    <div class="grow"><div class="t mono" style="font-size:13px">${esc(d.name)}</div><div class="s">${d.tables} table${d.tables === 1 ? '' : 's'} · ${d.mb} MB${d.site ? ` · used by <b>${esc(d.site)}</b>` : ''}</div></div>
-    <button class="btn ghost sm" data-dbexport="${esc(d.name)}">Export .sql</button><button class="btn ghost sm" data-dbimport="${esc(d.name)}">Import .sql</button><button class="btn ghost sm" data-dbdrop="${esc(d.name)}" aria-label="Delete ${esc(d.name)}">Delete</button></div>`).join('');
+  const several = new Set((S.dbs || []).map((d) => d.mysql || '8.4')).size > 1 || dbVersions().filter((v) => v.enabled).length > 1;
+  return list.map((d) => `<div class="line"><input type="checkbox" data-dbsel="${esc(dbKey(d))}" aria-label="Select ${esc(dbLabel(dbKey(d)))}" ${S.dbSel.includes(dbKey(d)) ? 'checked' : ''}>
+    <div class="grow"><div class="t mono" style="font-size:13px">${esc(d.name)}${several ? ` <span class="chip">MySQL ${esc(d.mysql || '8.4')}</span>` : ''}</div><div class="s">${d.tables} table${d.tables === 1 ? '' : 's'} · ${d.mb} MB${d.site ? ` · used by <b>${esc(d.site)}</b>` : ''}</div></div>
+    <button class="btn ghost sm" data-dbexport="${esc(dbKey(d))}">Export .sql</button><button class="btn ghost sm" data-dbimport="${esc(dbKey(d))}">Import .sql</button><button class="btn ghost sm" data-dbdrop="${esc(dbKey(d))}" aria-label="Delete ${esc(dbLabel(dbKey(d)))}">Delete</button></div>`).join('');
 }
 
 function pageDatabases() {
   const conn = `<div class="card"><h3>Connect from your Mac</h3><p class="mono" style="margin-top:6px;user-select:text">Host 127.0.0.1 · Port ${S.cfg ? S.cfg.mysql_port : 3306} · User root · Password root</p>
+      ${dbVersions().filter((v) => v.enabled && v.id !== '8.4').map((v) => `<p class="mono" style="user-select:text">MySQL ${v.id}: port ${v.port}</p>`).join('')}
       <p style="margin-top:8px">In wp-config.php use host <b class="mono">localhost</b>, user <b class="mono">root</b>, password <b class="mono">root</b>. Works with TablePlus, Sequel Ace and similar tools.</p></div>`;
   if (!S.dbs) {
     // MySQL is not running (or not loaded yet): show each site's own database like before.
@@ -837,8 +882,8 @@ function pageDatabases() {
       <div class="card"><p>${esc(S.dbErr || 'Loading…')}</p></div>${rows}</div></div>`;
   }
   const n = S.dbSel.length;
-  const allOn = dbShown().length > 0 && dbShown().every((d) => S.dbSel.includes(d.name));
-  return `<div class="head" data-tauri-drag-region><div data-tauri-drag-region><h1>Databases</h1><div class="sub">${S.dbs.length} on the shared MySQL server</div></div>
+  const allOn = dbShown().length > 0 && dbShown().every((d) => S.dbSel.includes(dbKey(d)));
+  return `<div class="head" data-tauri-drag-region><div data-tauri-drag-region><h1>Databases</h1><div class="sub">${S.dbs.length} on the running MySQL server${new Set(S.dbs.map((d) => d.mysql)).size > 1 ? 's' : ''}</div></div>
     <div class="tools"><button class="btn ghost" data-dbreload>Refresh</button><button class="btn" data-dbexportsel ${n ? '' : 'disabled'}>Export selected${n ? ` (${n})` : ''}</button></div></div>
     <div class="scroll"><div class="body">${conn}
       <div style="display:flex;gap:16px;align-items:center;margin:4px 0 8px"><label style="display:flex;gap:8px;align-items:center;font-weight:600"><input type="checkbox" data-dbselall ${allOn ? 'checked' : ''}> Select all</label><input class="field" id="dbq" style="flex:1;max-width:360px" placeholder="Find a database or site…" value="${esc(S.dbQ)}" autocomplete="off" spellcheck="false"></div>
@@ -907,7 +952,7 @@ function pageSearch() {
     : '<div class="card"><p>No sites yet. Add a site first.</p></div>';
   return `<div class="head" data-tauri-drag-region><div data-tauri-drag-region><h1>Search</h1><div class="sub">${sub}</div></div></div>
     <div class="scroll"><div class="body">
-      ${S.dl || S.busy.search ? `<div class="card" role="status"><div class="t" style="font-weight:600">${esc(S.dl || S.busy.search)}</div><div class="bar${S.dlPct == null ? ' ind' : ''}" aria-hidden="true"><span style="${S.dlPct == null ? '' : `width:${S.dlPct}%`}"></span></div></div>` : ''}
+      ${S.dl || S.busy.search ? `<div class="card" role="status"><div class="t" style="font-weight:600">${esc(S.dl || S.busy.search)}</div><div class="pbar${S.dlPct == null ? ' ind' : ''}" aria-hidden="true"><span style="${S.dlPct == null ? '' : `width:${S.dlPct}%`}"></span></div></div>` : ''}
       <div style="display:flex;align-items:center;justify-content:space-between;gap:10px"><div class="sec" style="margin:0">Engines</div><button class="btn ghost sm" data-searchcheck>Check for updates</button></div>
       ${anyOn ? '' : '<div class="card"><h3>Search is off</h3><p>Pick a version for a site below, or turn one on here. A version is downloaded the first time (Elasticsearch about 600 MB, OpenSearch about 300 MB). Versions run side by side on their own ports.</p></div>'}
       <div class="engines">${v.engines.map(engineCard).join('')}</div>
@@ -988,7 +1033,19 @@ function pageMysql() {
   const c = S.cfg;
   if (!c) return headHtml('MySQL', 'Database server options') + '<div class="scroll"><div class="body"><div class="card"><p>Loading…</p></div></div></div>';
   const tools = (S.tools || []).filter((x) => x.installed);
-  return headHtml('MySQL', `MySQL 8.4 is configured to use port ${c.mysql_port}.`) + `<div class="scroll"><div class="body">
+  const versionRow = (v) => {
+    const busy = S.busy[`mysql:${v.id}`];
+    const locked = v.id === '8.4' || (v.enabled && v.sites.length > 0) || !!busy;
+    const used = v.sites.length ? `${v.sites.length} site${v.sites.length === 1 ? '' : 's'}: ${v.sites.join(', ')}` : 'No sites';
+    const extra = v.id === '8.4' ? 'Default, always on' : !v.installed ? 'Downloads when switched on' : used;
+    return `<div class="line"><button class="switch ${v.enabled ? 'on' : ''}" role="switch" aria-checked="${v.enabled}" aria-label="MySQL ${v.id}" data-mysqlver="${v.id}" ${locked ? 'disabled' : ''}></button>
+      <div class="grow"><div class="t">MySQL ${v.id}</div><div class="s">Port ${v.port} · ${esc(v.id === '8.4' && v.sites.length ? `${extra} · ${used}` : extra)}${v.id === '5.7' ? '. Intel build: Apple Silicon Macs need Rosetta' : ''}</div></div>
+      ${busy ? `<span class="spin"></span><span>${esc(busy)}</span>` : `<span class="chip ${v.running ? 'ok' : 'off'}">${v.running ? 'Running' : v.enabled ? 'Stopped' : 'Off'}</span>`}</div>`;
+  };
+  return headHtml('MySQL', 'Each version runs on its own port, with its own databases.') + `<div class="scroll"><div class="body">
+    <div class="sec">Versions</div>
+    ${dbVersions().map(versionRow).join('')}
+    <div class="sec">Settings for all versions</div>
     <label class="line"><input type="checkbox" data-mysqlenable ${c.mysql_enabled ? 'checked' : ''}><div class="grow"><div class="t">Include MySQL server when starting services</div><div class="s">Turn off for sites that need no database. A running MySQL is stopped.</div></div></label>
     <div class="card"><h3>Password of the database user "root"</h3>
       <p>${c.password_is_default ? 'It is still the default, <span class="mono">root</span>.' : 'It has been changed.'} MySQL must be running to change it. Each site's wp-config.php keeps its own copy, so update DB_PASSWORD there afterwards.</p>
@@ -996,8 +1053,8 @@ function pageMysql() {
     <label class="line"><input type="checkbox" data-mysqlnet ${c.mysql_network ? 'checked' : ''}><div class="grow"><div class="t">Allow network access to MySQL</div><div class="s">${c.mysql_network ? 'From other computers on your network.' : 'Only from this Mac.'} Change the password first: with the default one anyone on your network could log in.</div></div></label>
     <div class="card"><h3>Administer MySQL with</h3>
       ${tools.length ? `<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">${tools.map((x) => `<button class="btn ghost" data-dbtool="${esc(x.name)}">Open ${esc(x.name)}</button>`).join('')}</div>` : '<p>No database app found (Sequel Ace, TablePlus, MySQL Workbench).</p>'}
-      <p style="margin-top:10px">Connect with host <span class="mono">127.0.0.1</span>, port <span class="mono">${c.mysql_port}</span>, user <span class="mono">root</span>.</p></div>
-    <div class="card"><h3>MySQL error log file</h3>
+      <p style="margin-top:10px">Connect with host <span class="mono">127.0.0.1</span>, port <span class="mono">${dbVersions().filter((v) => v.enabled).map((v) => v.port).join('</span> or <span class="mono">')}</span>, user <span class="mono">root</span>.</p></div>
+    <div class="card"><h3>MySQL 8.4 error log file</h3>
       <div class="f"><div class="pick"><input class="field mono" id="mysqllog" value="${esc(c.mysql_log)}" spellcheck="false"><button class="btn ghost" data-choosemysqllog>Choose…</button></div></div>
       <div style="display:flex;gap:8px;margin-top:10px"><button class="btn" data-savemysqllog>Save</button><button class="btn ghost" data-resetmysqllog>Use default</button><button class="btn ghost" data-showmysqllog>Show in Finder</button></div></div>
   </div></div>`;
@@ -1069,6 +1126,13 @@ function onDocClick(e) {
   if (t.closest('[data-stdports]')) { $('#p-http').value = 80; $('#p-https').value = 443; $('#p-mysql').value = 3306; return; }
   if (t.closest('[data-detectports]')) return invoke('detect_ports').then(([a, b, c]) => { $('#p-http').value = a; $('#p-https').value = b; $('#p-mysql').value = c; toast('Free ports found. Click Apply to use them'); }).catch((x) => toast(String(x), true));
   if (t.closest('[data-changepw]')) { const pw = $('#newpw').value; if (!pw) return toast('Type the new password first', true); return invoke('change_mysql_password', { password: pw }).then(cfgDone('Password changed. Update DB_PASSWORD in each wp-config.php')).catch(cfgFail); }
+  const mv = get('data-mysqlver');
+  if (mv) {
+    const on = !dbVersion(mv).enabled;
+    const done = act(`mysql:${mv}`, on ? 'Setting up…' : 'Stopping…', () => invoke('set_mysql_version', { version: mv, on }), on ? `MySQL ${mv} is on` : `MySQL ${mv} is off. Its databases are kept`);
+    render();
+    return done.then(loadCfg);
+  }
   if (t.matches('[data-mysqlenable]')) return invoke('set_mysql_enabled', { on: t.checked }).then(cfgDone(t.checked ? 'MySQL will start with the services' : 'MySQL is left out of the services')).catch(cfgFail);
   if (t.matches('[data-mysqlnet]')) return invoke('set_mysql_network', { on: t.checked }).then(cfgDone(t.checked ? 'MySQL accepts network connections' : 'MySQL accepts only this Mac')).catch(cfgFail);
   const dbt = get('data-dbtool'); if (dbt) return invoke('open_db_tool', { name: dbt }).catch((x) => toast(String(x), true));
@@ -1097,21 +1161,21 @@ function onDocClick(e) {
     return render();
   }
   if (t.matches('[data-dbselall]')) {
-    const shown = dbShown().map((d) => d.name);
+    const shown = dbShown().map(dbKey);
     S.dbSel = t.checked ? [...new Set([...S.dbSel, ...shown])] : S.dbSel.filter((x) => !shown.includes(x));
     return render();
   }
   if (t.closest('[data-dbreload]')) return loadDbs();
   if (t.closest('[data-dbexportsel]')) return act('*', `Exporting ${S.dbSel.length} database(s)…`, () => invoke('export_databases', { names: S.dbSel }), (p) => `Saved in ${tilde(p)}`);
   const dbx = get('data-dbexport');
-  if (dbx) return act('*', `Exporting ${dbx}…`, () => invoke('export_databases', { names: [dbx] }), (p) => `Saved in ${tilde(p)}`);
+  if (dbx) return act('*', `Exporting ${dbLabel(dbx)}…`, () => invoke('export_databases', { names: [dbx] }), (p) => `Saved in ${tilde(p)}`);
   const dbi = get('data-dbimport');
-  if (dbi) return act('*', null, () => invoke('import_database', { name: dbi }), (ok) => (ok ? `Imported into ${dbi}` : 'Import cancelled')).then(loadDbs);
+  if (dbi) return act('*', null, () => invoke('import_database', { name: dbi }), (ok) => (ok ? `Imported into ${dbLabel(dbi)}` : 'Import cancelled')).then(loadDbs);
   const dbd = get('data-dbdrop');
   if (dbd) {
-    const d = (S.dbs || []).find((x) => x.name === dbd);
-    return confirmBox(`Delete ${dbd}?`, `This permanently deletes the database and its ${d ? d.tables : ''} tables${d && d.site ? `. The site ${d.site} uses it and will stop working until you import it again` : ''}. Export it first if you may need it.`, 'Delete', async () => {
-      await act('*', 'Deleting…', () => invoke('drop_database', { name: dbd }), `${dbd} was deleted`);
+    const d = dbOnKey(dbd);
+    return confirmBox(`Delete ${dbLabel(dbd)}?`, `This permanently deletes the database and its ${d ? d.tables : ''} tables${d && d.site ? `. The site ${d.site} uses it and will stop working until you import it again` : ''}. Export it first if you may need it.`, 'Delete', async () => {
+      await act('*', 'Deleting…', () => invoke('drop_database', { name: dbd }), `${dbLabel(dbd)} was deleted`);
       loadDbs();
     });
   }

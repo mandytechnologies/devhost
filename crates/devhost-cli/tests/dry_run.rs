@@ -137,3 +137,40 @@ fn edit_folder_and_address() {
     assert!(!out.status.success());
     assert_eq!(sites, fs::read_to_string(home.join("sites.json")).unwrap());
 }
+
+#[test]
+fn a_site_can_use_another_mysql_version() {
+    let tmp = tempfile::tempdir().unwrap();
+    let project = tmp.path().join("shop");
+    fs::create_dir(&project).unwrap();
+    let home = tmp.path().join("devhost-home");
+    let hosts = tmp.path().join("hosts");
+    fs::write(&hosts, "127.0.0.1 localhost\n").unwrap();
+    let out = devhost(&project, &home, &hosts, &["init", "--name", "shop"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let out = devhost(&project, &home, &hosts, &["--dry-run", "start"]);
+    assert!(out.status.success(), "{}", text(&out));
+
+    // a version that is not switched on is refused
+    let out = devhost(&project, &home, &hosts, &["--dry-run", "mysql-version", "use", "shop", "5.7"]);
+    assert!(!out.status.success(), "{}", text(&out));
+
+    // settings are not written in a dry run, so switch it on by hand
+    fs::write(home.join("settings.json"), r#"{"mysql_versions":["5.7"]}"#).unwrap();
+    let out = devhost(&project, &home, &hosts, &["--dry-run", "mysql-version", "use", "shop", "5.7"]);
+    let log = text(&out);
+    assert!(out.status.success(), "{log}");
+    assert!(log.contains("Downloading Database (MySQL 5.7)"), "{log}");
+    assert!(log.contains("my57.cnf"), "{log}");
+    assert!(log.contains("shop-from-mysql-8.4.sql") || log.contains("shop_db-from-mysql-8.4.sql"), "{log}");
+    let yaml = fs::read_to_string(project.join("devhost.yaml")).unwrap();
+    assert!(yaml.contains("mysql: '5.7'") || yaml.contains("mysql: \"5.7\""), "{yaml}");
+    let cnf = fs::read_to_string(home.join("mysql/my57.cnf")).unwrap();
+    assert!(cnf.contains("port = 3309") && cnf.contains("data/mysql57"), "{cnf}");
+
+    // in use, so it cannot be switched off; 8.4 never
+    let out = devhost(&project, &home, &hosts, &["--dry-run", "mysql-version", "off", "5.7"]);
+    assert!(!out.status.success(), "{}", text(&out));
+    let out = devhost(&project, &home, &hosts, &["--dry-run", "mysql-version", "off", "8.4"]);
+    assert!(!out.status.success(), "{}", text(&out));
+}

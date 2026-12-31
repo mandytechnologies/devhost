@@ -28,6 +28,9 @@ pub struct SiteConfig {
     /// Database name. Defaults to `<name>_db`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub database: Option<String>,
+    /// MySQL version the site uses: "8.4" (default), "8.0" or "5.7".
+    #[serde(default = "default_mysql", skip_serializing_if = "is_default_mysql")]
+    pub mysql: String,
     /// Extra addresses served by the same folder, such as the other sites of a multisite
     /// network (`kbwfinancial.local`). Like MAMP PRO's aliases.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -38,6 +41,13 @@ pub struct SiteConfig {
     /// Which search engine the site uses: "elasticsearch" (default) or "opensearch".
     #[serde(default = "default_engine", skip_serializing_if = "is_default_engine")]
     pub search_engine: String,
+}
+
+fn default_mysql() -> String {
+    crate::mysql::DEFAULT_VERSION.to_string()
+}
+fn is_default_mysql(v: &String) -> bool {
+    v == crate::mysql::DEFAULT_VERSION
 }
 
 fn default_engine() -> String {
@@ -70,6 +80,7 @@ impl SiteConfig {
             docroot: default_docroot(),
             https: true,
             database: None,
+            mysql: default_mysql(),
             aliases: Vec::new(),
             search: false,
             search_engine: default_engine(),
@@ -95,6 +106,9 @@ impl SiteConfig {
                 self.php,
                 SUPPORTED_PHP.join(", ")
             );
+        }
+        if crate::mysql::Db::parse(&self.mysql).is_none() {
+            bail!("MySQL {} is not offered. Choose 8.4, 8.0 or 5.7", self.mysql);
         }
         let docroot = Path::new(&self.docroot);
         if docroot.is_absolute() || docroot.components().any(|c| matches!(c, Component::ParentDir)) {

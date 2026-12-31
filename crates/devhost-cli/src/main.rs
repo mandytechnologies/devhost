@@ -37,6 +37,15 @@ enum Cmd {
         #[arg(long)]
         domain: Option<String>,
     },
+    /// MySQL versions: `devhost mysql-version on 5.7`, `devhost mysql-version use shop 5.7`
+    MysqlVersion {
+        /// "on", "off" or "use"
+        action: String,
+        /// The version (for on and off), or the site (for use)
+        target: String,
+        /// The version, for "use"
+        version: Option<String>,
+    },
     /// Create devhost.yaml in the current folder
     Init {
         /// Site name (default: the folder name)
@@ -292,6 +301,7 @@ fn run() -> Result<()> {
                 docroot,
                 https: !no_https,
                 database: None,
+                mysql: None,
             };
             let (cfg, _) = engine::init_site(&new, force)?;
             let (name, domain) = (cfg.name, cfg.domain);
@@ -361,6 +371,18 @@ fn run() -> Result<()> {
             }
             let cfg = engine::update_site(&paths, &runner, &site, folder.as_deref(), domain.as_deref())?;
             println!("✓ {site} is now {}", cfg.url());
+            Ok(())
+        }
+
+        Cmd::MysqlVersion { action, target, version } => {
+            match (action.as_str(), version) {
+                ("on", None) | ("off", None) => {
+                    engine::set_mysql_version(&paths, &runner, &target, action == "on")?;
+                    println!("✓ MySQL {target} is {action}");
+                }
+                ("use", Some(v)) => println!("✓ {}", engine::set_site_mysql(&paths, &runner, &target, &v)?),
+                _ => anyhow::bail!("use: mysql-version on|off <version>, or mysql-version use <site> <version>"),
+            }
             Ok(())
         }
 

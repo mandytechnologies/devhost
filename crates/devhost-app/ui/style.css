@@ -74,8 +74,8 @@ button{cursor:default}
 .empty p{margin:0 0 18px;color:var(--soft);line-height:1.5}
 
 /* status bar */
-.bar{height:64px;flex:none;padding:0 24px;display:flex;align-items:center;gap:20px;background:rgba(255,255,255,.55);border-top:1px solid var(--line);font-size:12.5px}
-.svc{display:flex;align-items:center;gap:8px}
+.bar{height:64px;flex:none;padding:0 24px;display:flex;align-items:center;gap:6px 16px;flex-wrap:wrap;align-content:center;overflow:hidden;background:rgba(255,255,255,.55);border-top:1px solid var(--line);font-size:12.5px}
+.svc{display:flex;align-items:center;gap:8px;white-space:nowrap}
 .svc .d{width:8px;height:8px;border-radius:4px;background:#C9C6BE}
 .svc .d.on{background:var(--dot)}
 .svc b{font-weight:600} .svc span{color:var(--muted)}
@@ -199,11 +199,11 @@ label.line input[type=checkbox]{width:16px;height:16px;accent-color:var(--accent
 @media (max-width:900px){.engines{grid-template-columns:1fr}}
 
 /* download progress bar */
-.bar{height:8px;border-radius:4px;background:var(--chip);overflow:hidden;margin-top:8px}
-.bar span{display:block;height:100%;background:var(--accent);border-radius:4px;transition:width .3s}
-.bar.ind span{width:35%;animation:barslide 1.2s ease-in-out infinite alternate}
+.pbar{height:8px;border-radius:4px;background:var(--chip);overflow:hidden;margin-top:8px}
+.pbar span{display:block;height:100%;background:var(--accent);border-radius:4px;transition:width .3s}
+.pbar.ind span{width:35%;animation:barslide 1.2s ease-in-out infinite alternate}
 @keyframes barslide{from{margin-left:0}to{margin-left:65%}}
-@media (prefers-reduced-motion:reduce){.bar.ind span{animation:none;width:100%;opacity:.5}}
+@media (prefers-reduced-motion:reduce){.pbar.ind span{animation:none;width:100%;opacity:.5}}
 
 .engsel{height:32px;border:1px solid #CFCCC4;border-radius:8px;background:#fff;padding:0 8px;max-width:210px;flex:none;margin-right:4px}
 .engsel:disabled{opacity:.55}

@@ -8,6 +8,7 @@ use crate::hosts;
 use crate::paths::{hosts_path, Paths};
 use crate::proc;
 use crate::registry::Registry;
+use crate::mysql::Db;
 use crate::render::{self, DB_USER, MAIL_PORT, SMTP_PORT};
 use crate::settings::{self, Settings};
 use crate::runtime::Runner;
@@ -22,7 +23,6 @@ use std::process::Command;
 use std::time::Duration;
 
 const APACHE: &str = "apache";
-const MYSQL: &str = "mysql";
 const MAILPIT: &str = "mailpit";
 const SEARCH: &str = "search";
 const OPENSEARCH: &str = "opensearch";
@@ -57,8 +57,29 @@ fn web_ports() -> (u16, u16) {
     (get("DEVHOST_HTTP_PORT", saved.http_port), get("DEVHOST_HTTPS_PORT", saved.https_port))
 }
 
-fn mysql_port(paths: &Paths) -> u16 {
-    Settings::load(paths).mysql_port
+/// The MySQL version a site uses.
+fn site_db(cfg: &SiteConfig) -> Db {
+    Db::parse(&cfg.mysql).unwrap_or(Db::V84)
+}
+
+/// 8.4 plus every version a registered site uses: the servers that "Start services" starts.
+pub fn used_dbs(reg: &Registry) -> Vec<Db> {
+    Db::ALL.into_iter().filter(|v| *v == Db::V84 || reg.sites.values().any(|e| e.mysql == v.id())).collect()
+}
+
+/// Running MySQL versions, by id.
+pub fn running_dbs(paths: &Paths) -> std::collections::BTreeMap<String, bool> {
+    Db::ALL.into_iter().map(|v| (v.id().to_string(), proc::is_running(paths, v.proc()))).collect()
+}
+
+/// Switch a version on in the settings (a site asks for it).
+fn enable_db(paths: &Paths, r: &Runner, v: Db) -> Result<()> {
+    let mut st = Settings::load(paths);
+    if !v.enabled(&st) {
+        st.mysql_versions.push(v.id().to_string());
+        save_settings(paths, r, &st)?;
+    }
+    Ok(())
 }
 
 fn log_tail(paths: &Paths, service: &str) -> String {
@@ -96,7 +117,7 @@ pub fn needed_for(cfg: &SiteConfig) -> Vec<Component> {
         v.push(Component::Mailpit);
     }
     if !skip_db() {
-        v.push(Component::Mysql);
+        v.push(site_db(cfg).component());
     }
     if let Ok(p) = Paths::discover() {
         let st = Settings::load(&p);
@@ -136,14 +157,14 @@ pub fn setup(paths: &Paths, r: &Runner) -> Result<()> {
     }
     components::ensure(paths, r, &set)?;
     ensure_mail(paths, r)?;
-    ensure_db(paths, r)?;
+    ensure_db(paths, r, Db::V84)?;
     println!("✓ DevHost is ready. Run `devhost init` in a project folder to add your first site.");
     Ok(())
 }
 
 // ---------- database ----------
 
-fn mysql_args<'a>(paths: &'a Paths, with_password: bool, sock: &'a str) -> Vec<String> {
+fn mysql_args(paths: &Paths, with_password: bool, sock: &str) -> Vec<String> {
     let mut a = vec!["--protocol=socket".to_string(), format!("--socket={sock}"), format!("-u{DB_USER}")];
     if with_password {
         a.push(format!("-p{}", db_password(paths)));
@@ -151,62 +172,65 @@ fn mysql_args<'a>(paths: &'a Paths, with_password: bool, sock: &'a str) -> Vec<S
     a
 }
 
-fn mysql_exec(paths: &Paths, r: &Runner, sql: &str, with_password: bool) -> Result<()> {
-    let sock = s(&paths.mysql_socket());
-    let mut args = mysql_args(paths, with_password, &sock);
-    args.push("-e".into());
-    args.push(sql.to_string());
-    let refs: Vec<&str> = args.iter().map(|x| x.as_str()).collect();
-    r.run_quiet(&s(&components::mysql_bin(paths, "mysql")), &refs)
+/// Arguments for a client program talking to one version, plus `extra`.
+fn client_args(paths: &Paths, v: Db, with_password: bool, extra: &[&str]) -> Vec<String> {
+    let mut a = mysql_args(paths, with_password, &s(&v.socket(paths)));
+    a.extend(extra.iter().map(|x| x.to_string()));
+    a
 }
 
-fn mysql_ready(paths: &Paths, r: &Runner, with_password: bool) -> bool {
-    let sock = s(&paths.mysql_socket());
-    let mut args = mysql_args(paths, with_password, &sock);
-    args.push("-e".into());
-    args.push("SELECT 1".into());
-    let refs: Vec<&str> = args.iter().map(|x| x.as_str()).collect();
-    r.succeeds(&s(&components::mysql_bin(paths, "mysql")), &refs)
+fn refs(args: &[String]) -> Vec<&str> {
+    args.iter().map(|x| x.as_str()).collect()
 }
 
-/// Make sure the database server is initialised and running.
-fn ensure_db(paths: &Paths, r: &Runner) -> Result<()> {
+fn mysql_exec(paths: &Paths, r: &Runner, v: Db, sql: &str, with_password: bool) -> Result<()> {
+    let args = client_args(paths, v, with_password, &["-e", sql]);
+    r.run_quiet(&s(&v.bin(paths, "mysql")), &refs(&args))
+}
+
+fn mysql_ready(paths: &Paths, r: &Runner, v: Db, with_password: bool) -> bool {
+    let args = client_args(paths, v, with_password, &["-e", "SELECT 1"]);
+    r.succeeds(&s(&v.bin(paths, "mysql")), &refs(&args))
+}
+
+/// Make sure one database server is initialised and running.
+fn ensure_db(paths: &Paths, r: &Runner, v: Db) -> Result<()> {
     if skip_db() {
         return Ok(());
     }
-    let mysqld = components::mysql_bin(paths, "mysqld");
-    let basedir = Component::Mysql.dir(paths);
-    let conf = paths.mysql_conf();
+    let label = format!("The MySQL {} server", v.id());
+    let mysqld = v.bin(paths, "mysqld");
+    let basedir = v.component().dir(paths);
+    let conf = v.conf(paths);
     if let Some(dir) = conf.parent() {
         fs::create_dir_all(dir)?;
     }
-    fs::write(&conf, render::my_cnf(paths, &basedir))?;
+    fs::write(&conf, render::my_cnf(paths, &basedir, v))?;
     let defaults = format!("--defaults-file={}", conf.display());
+    let log = v.error_log(paths);
+    let log_name = format!("{}-error", v.proc());
 
-    let marker = paths.home.join("mysql/.configured");
-    let initialised = paths.mysql_data().join("auto.cnf").exists();
-    if !initialised {
-        println!("Preparing the database (first time only)...");
+    let marker = v.marker(paths);
+    if !v.initialised(paths) {
+        println!("Preparing MySQL {} (first time only)...", v.id());
         if !r.dry_run {
-            let _ = fs::remove_dir_all(paths.mysql_data());
-            fs::create_dir_all(paths.mysql_data())?;
+            let _ = fs::remove_dir_all(v.data(paths));
+            fs::create_dir_all(v.data(paths))?;
             let _ = fs::remove_file(&marker);
         }
         r.run_quiet(&s(&mysqld), &[&defaults, "--initialize-insecure"])
-            .with_context(|| format!("could not prepare the database{}", log_tail(paths, "mysql-error")))?;
+            .with_context(|| format!("could not prepare the database (see {}){}", log.display(), log_tail(paths, &log_name)))?;
     }
 
-    proc::start(r, paths, MYSQL, &mysqld, &[defaults], &[])?;
-    proc::wait_until(r, "The database server", 90, || {
-        proc::is_running(paths, MYSQL) && paths.mysql_socket().exists()
-    })
-    .map_err(|e| anyhow::anyhow!("{e}{}", log_tail(paths, "mysql-error")))?;
+    proc::start(r, paths, v.proc(), &mysqld, &[defaults], &[])?;
+    proc::wait_until(r, &label, 90, || proc::is_running(paths, v.proc()) && v.socket(paths).exists())
+        .map_err(|e| anyhow::anyhow!("{e}{}", log_tail(paths, &log_name)))?;
 
     if !marker.exists() {
         // A fresh server has a root user without a password. Give it the one sites expect.
-        let secured = !r.dry_run && mysql_ready(paths, r, true);
+        let secured = !r.dry_run && mysql_ready(paths, r, v, true);
         if !secured {
-            proc::wait_until(r, "The database server", 30, || mysql_ready(paths, r, false))?;
+            proc::wait_until(r, &label, 30, || mysql_ready(paths, r, v, false))?;
             let pw = settings::sql_quote(&db_password(paths));
             let sql = format!(
                 "ALTER USER 'root'@'localhost' IDENTIFIED WITH mysql_native_password BY '{pw}'; \
@@ -216,28 +240,27 @@ fn ensure_db(paths: &Paths, r: &Runner) -> Result<()> {
                  GRANT ALL PRIVILEGES ON *.* TO 'root'@'::1' WITH GRANT OPTION; \
                  FLUSH PRIVILEGES;"
             );
-            mysql_exec(paths, r, &sql, false)?;
+            mysql_exec(paths, r, v, &sql, false)?;
         }
         if !r.dry_run {
             fs::write(&marker, "ok")?;
         }
     }
-    proc::wait_until(r, "The database server", 30, || mysql_ready(paths, r, true))?;
+    proc::wait_until(r, &label, 30, || mysql_ready(paths, r, v, true))?;
     Ok(())
+}
+
+fn create_database_sql(db: &str) -> String {
+    format!("CREATE DATABASE IF NOT EXISTS `{db}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci")
 }
 
 fn create_database(paths: &Paths, r: &Runner, cfg: &SiteConfig) -> Result<()> {
     if skip_db() {
         return Ok(());
     }
-    let sql = format!(
-        "CREATE DATABASE IF NOT EXISTS `{}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci",
-        cfg.db_name()
-    );
-    mysql_exec(paths, r, &sql, true)
+    mysql_exec(paths, r, site_db(cfg), &create_database_sql(&cfg.db_name()), true)
 }
 
-/// Whether the mail catcher is switched on (it is, unless the user turned it off).
 pub fn mail_enabled(paths: &Paths) -> bool {
     !paths.mail_off_marker().exists()
 }
@@ -991,7 +1014,10 @@ pub fn start_site(paths: &Paths, r: &Runner, root: &Path) -> Result<SiteConfig> 
     sync_hosts(r, &reg)?;
 
     ensure_mail(paths, r)?;
-    ensure_db(paths, r)?;
+    if !skip_db() {
+        enable_db(paths, r, site_db(&cfg))?;
+    }
+    ensure_db(paths, r, site_db(&cfg))?;
     ensure_search(paths, r)?;
     create_database(paths, r, &cfg)?;
 
@@ -1064,7 +1090,9 @@ pub fn shutdown_all(paths: &Paths, r: &Runner) -> Result<()> {
     for eng in Eng::ALL {
         proc::stop(r, paths, eng.proc())?;
     }
-    proc::stop(r, paths, MYSQL)?;
+    for v in Db::ALL {
+        proc::stop(r, paths, v.proc())?;
+    }
     Ok(())
 }
 
@@ -1097,6 +1125,7 @@ pub struct SiteStatus {
     pub https: bool,
     pub folder: String,
     pub database: String,
+    pub mysql: String,
     pub aliases: Vec<String>,
     pub running: bool,
     pub search: bool,
@@ -1125,6 +1154,7 @@ pub fn list_sites(paths: &Paths, _r: &Runner) -> Result<Vec<SiteStatus>> {
                 php: e.php.clone(),
                 https: e.https,
                 folder: e.root.to_string_lossy().into_owned(),
+                mysql: e.mysql.clone(),
                 database: load_site(&e.root)
                     .map(|c| c.db_name())
                     .unwrap_or_else(|_| format!("{}_db", e.name.replace('-', "_"))),
@@ -1196,6 +1226,7 @@ pub fn update_site(paths: &Paths, r: &Runner, name: &str, folder: Option<&Path>,
     let mut cfg = from_file(&entry.root).or_else(|| from_file(&root)).unwrap_or_else(|| {
         let mut c = SiteConfig::new(name, &entry.domain, &entry.php);
         c.https = entry.https;
+        c.mysql = entry.mysql.clone();
         c.aliases = entry.aliases.clone();
         c.search = entry.search;
         c.search_engine = entry.search_engine.clone();
@@ -1281,20 +1312,24 @@ pub fn remove_alias(paths: &Paths, r: &Runner, name: &str, alias: &str) -> Resul
 
 pub fn db_info(cfg: &SiteConfig) -> String {
     let st = Paths::discover().map(|p| Settings::load(&p)).unwrap_or_default();
+    let v = site_db(cfg);
+    let port = v.port(&st);
+    // "localhost" reaches the right version by itself; an IP address needs the port.
+    let host = if v == Db::V84 && port == 3306 { "'localhost' or '127.0.0.1'".to_string() } else { format!("'localhost' or '127.0.0.1:{port}'") };
     format!(
-        "Database:  {db}\nUser:      {DB_USER}\nPassword:  {pw}\nHost:      127.0.0.1  (or localhost)\nPort:      {port}\nIn wp-config.php: DB_HOST 'localhost' or '127.0.0.1'",
+        "Database:  {db}\nUser:      {DB_USER}\nPassword:  {pw}\nMySQL:     {ver}\nPort:      {port}\nIn wp-config.php: DB_HOST {host}",
         db = cfg.db_name(),
         pw = st.mysql_password,
-        port = st.mysql_port,
+        ver = v.id(),
     )
 }
 
 pub fn db_import(paths: &Paths, r: &Runner, cfg: &SiteConfig, file: &Path) -> Result<()> {
-    db_import_to(paths, r, &cfg.db_name(), file)
+    db_import_to(paths, r, site_db(cfg), &cfg.db_name(), file)
 }
 
 pub fn db_export(paths: &Paths, r: &Runner, cfg: &SiteConfig, file: &Path) -> Result<()> {
-    db_export_from(paths, r, &cfg.db_name(), file)
+    db_export_from(paths, r, site_db(cfg), &cfg.db_name(), file)
 }
 
 const SYSTEM_DBS: [&str; 4] = ["information_schema", "performance_schema", "mysql", "sys"];
@@ -1311,33 +1346,27 @@ fn check_db_name(db: &str) -> Result<()> {
 }
 
 /// Import a .sql file into the named database (created if it does not exist).
-pub fn db_import_to(paths: &Paths, r: &Runner, db: &str, file: &Path) -> Result<()> {
+pub fn db_import_to(paths: &Paths, r: &Runner, v: Db, db: &str, file: &Path) -> Result<()> {
     check_db_name(db)?;
     if !r.dry_run && !file.exists() {
         bail!("{} does not exist", file.display());
     }
-    components::ensure(paths, r, &[Component::Mysql])?;
-    ensure_db(paths, r)?;
-    mysql_exec(paths, r, &format!("CREATE DATABASE IF NOT EXISTS `{db}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"), true)?;
-    let sock = s(&paths.mysql_socket());
-    let mut args = mysql_args(paths, true, &sock);
-    args.push(db.to_string());
-    let refs: Vec<&str> = args.iter().map(|x| x.as_str()).collect();
-    r.run_sql_file(&s(&components::mysql_bin(paths, "mysql")), &refs, file)
+    components::ensure(paths, r, &[v.component()])?;
+    ensure_db(paths, r, v)?;
+    mysql_exec(paths, r, v, &create_database_sql(db), true)?;
+    let args = client_args(paths, v, true, &[db]);
+    r.run_sql_file(&s(&v.bin(paths, "mysql")), &refs(&args), file)
 }
 
-pub fn db_export_from(paths: &Paths, r: &Runner, db: &str, file: &Path) -> Result<()> {
+pub fn db_export_from(paths: &Paths, r: &Runner, v: Db, db: &str, file: &Path) -> Result<()> {
     check_db_name(db)?;
-    components::ensure(paths, r, &[Component::Mysql])?;
-    ensure_db(paths, r)?;
-    let sock = s(&paths.mysql_socket());
-    let mut args = mysql_args(paths, true, &sock);
-    args.push(db.to_string());
-    let refs: Vec<&str> = args.iter().map(|x| x.as_str()).collect();
-    r.run_to_file(&s(&components::mysql_bin(paths, "mysqldump")), &refs, file)
+    components::ensure(paths, r, &[v.component()])?;
+    ensure_db(paths, r, v)?;
+    let args = client_args(paths, v, true, &[db]);
+    r.run_to_file(&s(&v.bin(paths, "mysqldump")), &refs(&args), file)
 }
 
-/// One database on the MySQL server.
+/// One database on a MySQL server.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct DbEntry {
     pub name: String,
@@ -1345,6 +1374,8 @@ pub struct DbEntry {
     pub mb: f64,
     /// The site that uses this database, if any.
     pub site: Option<String>,
+    /// The MySQL version the database is on.
+    pub mysql: String,
 }
 
 /// Parse `name<TAB>tables<TAB>mb` lines from the mysql client.
@@ -1358,28 +1389,38 @@ pub fn parse_db_rows(text: &str) -> Vec<DbEntry> {
             }
             let tables = p.next()?.trim().parse().ok()?;
             let mb = p.next()?.trim().parse().unwrap_or(0.0);
-            Some(DbEntry { name, tables, mb, site: None })
+            Some(DbEntry { name, tables, mb, site: None, mysql: Db::V84.id().to_string() })
         })
         .collect()
 }
 
-/// Every database on the server (not MySQL's own), with the site that uses each one.
+/// The databases on one running server (not MySQL's own).
+fn databases_on(paths: &Paths, r: &Runner, v: Db) -> Result<Vec<DbEntry>> {
+    let sql = "SELECT s.schema_name, COUNT(t.table_name), COALESCE(ROUND(SUM(t.data_length + t.index_length) / 1048576, 1), 0) \
+        FROM information_schema.schemata s LEFT JOIN information_schema.tables t ON t.table_schema = s.schema_name \
+        WHERE s.schema_name NOT IN ('information_schema','performance_schema','mysql','sys') GROUP BY s.schema_name ORDER BY s.schema_name";
+    let args = client_args(paths, v, true, &["-N", "-B", "-e", sql]);
+    let mut rows = parse_db_rows(&r.output(&s(&v.bin(paths, "mysql")), &refs(&args))?);
+    for row in &mut rows {
+        row.mysql = v.id().to_string();
+    }
+    Ok(rows)
+}
+
+/// Every database on every running server, with the site that uses each one.
 pub fn list_databases(paths: &Paths, r: &Runner) -> Result<Vec<DbEntry>> {
-    if !proc::is_running(paths, MYSQL) {
+    let running: Vec<Db> = Db::ALL.into_iter().filter(|v| proc::is_running(paths, v.proc())).collect();
+    if running.is_empty() {
         bail!("MySQL is not running. Press Start services first");
     }
-    let sock = s(&paths.mysql_socket());
-    let mut args = mysql_args(paths, true, &sock);
-    args.extend(["-N".into(), "-B".into(), "-e".into(), "SELECT s.schema_name, COUNT(t.table_name), COALESCE(ROUND(SUM(t.data_length + t.index_length) / 1048576, 1), 0) \
-        FROM information_schema.schemata s LEFT JOIN information_schema.tables t ON t.table_schema = s.schema_name \
-        WHERE s.schema_name NOT IN ('information_schema','performance_schema','mysql','sys') GROUP BY s.schema_name ORDER BY s.schema_name".into()]);
-    let refs: Vec<&str> = args.iter().map(|x| x.as_str()).collect();
-    let text = r.output(&s(&components::mysql_bin(paths, "mysql")), &refs)?;
-    let mut rows = parse_db_rows(&text);
+    let mut rows = Vec::new();
+    for v in running {
+        rows.extend(databases_on(paths, r, v)?);
+    }
     let reg = Registry::load(paths).unwrap_or_default();
     for e in reg.sites.values() {
         let db = load_site(&e.root).map(|c| c.db_name()).unwrap_or_else(|_| format!("{}_db", e.name.replace('-', "_")));
-        for row in rows.iter_mut().filter(|d| d.name == db) {
+        for row in rows.iter_mut().filter(|d| d.name == db && d.mysql == e.mysql) {
             row.site = Some(e.name.clone());
         }
     }
@@ -1387,12 +1428,12 @@ pub fn list_databases(paths: &Paths, r: &Runner) -> Result<Vec<DbEntry>> {
 }
 
 /// Delete a database and everything in it. Cannot be undone.
-pub fn drop_database(paths: &Paths, r: &Runner, db: &str) -> Result<()> {
+pub fn drop_database(paths: &Paths, r: &Runner, v: Db, db: &str) -> Result<()> {
     check_db_name(db)?;
-    if !proc::is_running(paths, MYSQL) {
-        bail!("MySQL is not running. Press Start services first");
+    if !proc::is_running(paths, v.proc()) {
+        bail!("MySQL {} is not running. Press Start services first", v.id());
     }
-    mysql_exec(paths, r, &format!("DROP DATABASE `{db}`"), true)
+    mysql_exec(paths, r, v, &format!("DROP DATABASE `{db}`"), true)
 }
 
 /// Make a site use another database (`None`: back to `<name>_db`). The database is created if it is missing.
@@ -1413,16 +1454,139 @@ pub fn set_site_database(paths: &Paths, r: &Runner, name: &str, db: Option<&str>
     };
     cfg.validate()?;
     cfg.save(&file)?;
-    if !skip_db() && proc::is_running(paths, MYSQL) {
+    if !skip_db() && proc::is_running(paths, site_db(&cfg).proc()) {
         create_database(paths, r, &cfg)?;
     }
     Ok(cfg)
 }
 
+/// Move a site to another MySQL version. Its database is copied when the new server does not
+/// have it yet; a copy that is already there is never overwritten, and nothing is deleted
+/// from the old server. Returns a sentence saying what happened.
+pub fn set_site_mysql(paths: &Paths, r: &Runner, name: &str, version: &str) -> Result<String> {
+    let Some(to) = Db::parse(version) else { bail!("MySQL {version} is not offered. Choose 8.4, 8.0 or 5.7") };
+    let root = site_root(paths, name)?;
+    let mut cfg = SiteConfig::load(&root.join(CONFIG_FILE))?;
+    let from = site_db(&cfg);
+    if from == to {
+        return Ok(format!("{name} already uses MySQL {}", to.id()));
+    }
+    if !to.enabled(&Settings::load(paths)) {
+        bail!("switch MySQL {} on first, on the MySQL page", to.id());
+    }
+    let mut note = format!("{name} now uses MySQL {}", to.id());
+    if !skip_db() {
+        components::ensure(paths, r, &[to.component()])?;
+        ensure_db(paths, r, to)?;
+        note = format!("{note}. {}", copy_between(paths, r, from, to, &cfg.db_name())?);
+    }
+    cfg.mysql = to.id().to_string();
+    apply_addresses(paths, r, &root, &cfg)?;
+    cfg.save(&root.join(CONFIG_FILE))?;
+    // Stop the old server when nothing needs it any more.
+    let reg = Registry::load(paths)?;
+    if !used_dbs(&reg).contains(&from) {
+        proc::stop(r, paths, from.proc())?;
+    }
+    Ok(note)
+}
+
+/// Copy one database from a version to another, unless the target already has it.
+fn copy_between(paths: &Paths, r: &Runner, from: Db, to: Db, db: &str) -> Result<String> {
+    let create = create_database_sql(db);
+    if !r.dry_run {
+        if databases_on(paths, r, to)?.iter().any(|d| d.name == db && d.tables > 0) {
+            return Ok(format!("MySQL {} already had its own copy of {db}, which was left as it is", to.id()));
+        }
+        if !from.initialised(paths) {
+            mysql_exec(paths, r, to, &create, true)?;
+            return Ok(format!("{db} is a new, empty database"));
+        }
+    }
+    components::ensure(paths, r, &[from.component()])?;
+    ensure_db(paths, r, from)?;
+    if !r.dry_run && !databases_on(paths, r, from)?.iter().any(|d| d.name == db && d.tables > 0) {
+        mysql_exec(paths, r, to, &create, true)?;
+        return Ok(format!("{db} had no tables, so it starts empty"));
+    }
+    let folder = paths.home.join("backups");
+    if !r.dry_run {
+        fs::create_dir_all(&folder)?;
+    }
+    let file = folder.join(format!("{db}-from-mysql-{}.sql", from.id()));
+    let dump = client_args(paths, from, true, &["--single-transaction", "--routines", "--events", "--loose-set-gtid-purged=OFF", "--no-tablespaces", db]);
+    r.run_to_file(&s(&from.bin(paths, "mysqldump")), &refs(&dump), &file)
+        .with_context(|| format!("could not export {db} from MySQL {}", from.id()))?;
+    mysql_exec(paths, r, to, &create, true)?;
+    let load = client_args(paths, to, true, &["--default-character-set=utf8mb4", db]);
+    if let Err(e) = r.run_sql_file(&s(&to.bin(paths, "mysql")), &refs(&load), &file) {
+        // Only the half-made copy is removed: the target had no tables before.
+        let _ = mysql_exec(paths, r, to, &format!("DROP DATABASE `{db}`"), true);
+        bail!("{db} could not be copied to MySQL {}, so the site stays on {}. {e:#}", to.id(), from.id());
+    }
+    Ok(format!("{db} was copied from MySQL {}", from.id()))
+}
+
+/// Offer a MySQL version to sites, or stop offering it. Its databases are always kept.
+pub fn set_mysql_version(paths: &Paths, r: &Runner, version: &str, on: bool) -> Result<()> {
+    let Some(v) = Db::parse(version) else { bail!("MySQL {version} is not offered. Choose 8.4, 8.0 or 5.7") };
+    if v == Db::V84 {
+        if on {
+            return Ok(());
+        }
+        bail!("MySQL 8.4 is the default and stays on");
+    }
+    if on {
+        components::ensure(paths, r, &[v.component()])?;
+        enable_db(paths, r, v)?;
+        // Start it now if the other services are running.
+        if proc::is_running(paths, APACHE) || proc::is_running(paths, Db::V84.proc()) {
+            ensure_db(paths, r, v)?;
+        }
+        return Ok(());
+    }
+    let users: Vec<String> = Registry::load(paths)?.sites.values().filter(|e| e.mysql == v.id()).map(|e| e.name.clone()).collect();
+    if !users.is_empty() {
+        bail!("{} uses MySQL {}. Move it to another version first", users.join(", "), v.id());
+    }
+    proc::stop(r, paths, v.proc())?;
+    let mut st = Settings::load(paths);
+    st.mysql_versions.retain(|x| x != v.id());
+    save_settings(paths, r, &st)
+}
+
+/// One version, for the MySQL page and the menus.
+#[derive(Debug, Clone, Serialize)]
+pub struct DbVersion {
+    pub id: String,
+    pub port: u16,
+    pub enabled: bool,
+    pub installed: bool,
+    pub running: bool,
+    /// Sites that use this version.
+    pub sites: Vec<String>,
+}
+
+pub fn mysql_versions(paths: &Paths) -> Vec<DbVersion> {
+    let st = Settings::load(paths);
+    let reg = Registry::load(paths).unwrap_or_default();
+    Db::ALL
+        .into_iter()
+        .map(|v| DbVersion {
+            id: v.id().to_string(),
+            port: v.port(&st),
+            enabled: v.enabled(&st),
+            installed: v.component().installed(paths),
+            running: proc::is_running(paths, v.proc()),
+            sites: reg.sites.values().filter(|e| e.mysql == v.id()).map(|e| e.name.clone()).collect(),
+        })
+        .collect()
+}
+
 /// Run WP-CLI for the site with the site's PHP version.
 pub fn wp(paths: &Paths, r: &Runner, root: &Path, cfg: &SiteConfig, args: &[String]) -> Result<()> {
-    components::ensure(paths, r, &[Component::WpCli, Component::Php(cfg.php.clone()), Component::Mysql])?;
-    ensure_db(paths, r)?;
+    components::ensure(paths, r, &[Component::WpCli, Component::Php(cfg.php.clone()), site_db(cfg).component()])?;
+    ensure_db(paths, r, site_db(cfg))?;
     write_php_files(paths, &cfg.php)?;
     let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let wp_root = match cfg.docroot_clean().as_str() {
@@ -1433,7 +1597,12 @@ pub fn wp(paths: &Paths, r: &Runner, root: &Path, cfg: &SiteConfig, args: &[Stri
     let ini = s(&paths.php_ini(&cfg.php));
     let phar = s(&components::wpcli_phar(paths));
     let path_arg = format!("--path={}", wp_root.display());
-    let mut cmd: Vec<&str> = vec!["-c", &ini, &phar, &path_arg];
+    // Point PHP and the mysql client programs at this site's MySQL version.
+    let socket = site_db(cfg).socket(paths);
+    env::set_var("MYSQL_UNIX_PORT", &socket);
+    let mysqli = format!("mysqli.default_socket={}", socket.display());
+    let pdo = format!("pdo_mysql.default_socket={}", socket.display());
+    let mut cmd: Vec<&str> = vec!["-c", &ini, "-d", &mysqli, "-d", &pdo, &phar, &path_arg];
     cmd.extend(args.iter().map(|a| a.as_str()));
     r.run(&php, &cmd)
 }
@@ -1471,7 +1640,7 @@ fn port_owner(port: u16) -> Option<(i32, String)> {
 
 fn port_check(paths: &Paths, port: u16, label: &str) -> Check {
     let ours = |pid: i32| {
-        ["apache", "mysql", "mailpit", "search", "search7", "opensearch", "opensearch3"].iter().any(|n| {
+        ["apache", "mysql", "mysql80", "mysql57", "mailpit", "search", "search7", "opensearch", "opensearch3"].iter().any(|n| {
             fs::read_to_string(paths.pid_file(n)).ok().and_then(|t| t.split_whitespace().next().and_then(|p| p.parse::<i32>().ok())) == Some(pid)
         })
     };
@@ -1512,9 +1681,14 @@ pub fn doctor(paths: &Paths, _r: &Runner) -> Vec<Check> {
         out.push(port_check(paths, http, &format!("Port {http} is free for the web server")));
         out.push(port_check(paths, https, &format!("Port {https} is free for the web server")));
     }
-    if !proc::is_running(paths, MYSQL) && !skip_db() {
-        let mp = mysql_port(paths);
-        out.push(port_check(paths, mp, &format!("Port {mp} is free for the database")));
+    if !skip_db() {
+        let st = Settings::load(paths);
+        for v in used_dbs(&Registry::load(paths).unwrap_or_default()) {
+            if !proc::is_running(paths, v.proc()) {
+                let mp = v.port(&st);
+                out.push(port_check(paths, mp, &format!("Port {mp} is free for the database")));
+            }
+        }
     }
     let st = Settings::load(paths);
     for eng in Eng::ALL.iter().filter(|e| e.enabled(&st)) {
@@ -1567,6 +1741,8 @@ pub struct NewSite {
     pub https: bool,
     /// Use this existing database instead of `<name>_db`.
     pub database: Option<String>,
+    /// MySQL version, when it is not the default.
+    pub mysql: Option<String>,
 }
 
 /// Create `devhost.yaml` in a project folder. If the folder already has one, it is kept.
@@ -1582,6 +1758,13 @@ pub fn init_site(new: &NewSite, force: bool) -> Result<(SiteConfig, bool)> {
     }
     if file.exists() && !force {
         let mut cfg = SiteConfig::load(&file)?;
+        if let Some(v) = new.mysql.as_deref().filter(|v| *v != crate::mysql::DEFAULT_VERSION) {
+            if cfg.mysql != v {
+                cfg.mysql = v.to_string();
+                cfg.validate()?;
+                cfg.save(&file)?;
+            }
+        }
         // A database typed or picked now wins over the one saved in the folder earlier.
         if let Some(db) = new.database.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
             if cfg.db_name() != db {
@@ -1609,6 +1792,9 @@ pub fn init_site(new: &NewSite, force: bool) -> Result<(SiteConfig, bool)> {
     cfg.docroot = if new.docroot.trim().is_empty() { ".".into() } else { new.docroot.trim().to_string() };
     cfg.https = new.https;
     cfg.database = new.database.as_deref().map(str::trim).filter(|d| !d.is_empty()).map(str::to_string);
+    if let Some(v) = &new.mysql {
+        cfg.mysql = v.clone();
+    }
     cfg.validate()?;
     cfg.save(&file)?;
     Ok((cfg, true))
@@ -1649,7 +1835,7 @@ pub fn start_services(paths: &Paths, r: &Runner) -> Result<StartReport> {
     paths.ensure_dirs()?;
     components::ensure(paths, r, &core_set())?;
     ensure_mail(paths, r)?;
-    ensure_db(paths, r)?;
+    ensure_db(paths, r, Db::V84)?;
     ensure_search(paths, r)?;
     let reg = Registry::load(paths)?;
     let roots: Vec<(String, PathBuf)> = reg.sites.values().map(|e| (e.name.clone(), e.root.clone())).collect();
@@ -1706,13 +1892,18 @@ fn start_sites(paths: &Paths, r: &Runner, sites: &[(String, PathBuf)]) -> StartR
         return report;
     }
 
-    // Databases: one statement for all of them.
+    // Databases: one server and one statement per MySQL version in use.
     if !skip_db() {
-        let sql: Vec<String> = ok
-            .iter()
-            .map(|(c, _)| format!("CREATE DATABASE IF NOT EXISTS `{}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci", c.db_name()))
-            .collect();
-        step("databases", mysql_exec(paths, r, &sql.join("; "), true), &mut report);
+        for v in Db::ALL {
+            let sql: Vec<String> = ok.iter().filter(|(c, _)| site_db(c) == v).map(|(c, _)| create_database_sql(&c.db_name())).collect();
+            if sql.is_empty() {
+                continue;
+            }
+            let res = enable_db(paths, r, v)
+                .and_then(|_| ensure_db(paths, r, v))
+                .and_then(|_| mysql_exec(paths, r, v, &sql.join("; "), true));
+            step(&format!("MySQL {}", v.id()), res, &mut report);
+        }
     }
 
     // Certificates and the Apache files for every site, then ONE Apache reload.
@@ -1867,6 +2058,7 @@ pub struct SettingsView {
     pub mysql_log: String,
     pub password_is_default: bool,
     pub mysql_running: bool,
+    pub mysql_versions: Vec<DbVersion>,
 }
 
 pub fn settings_view(paths: &Paths) -> SettingsView {
@@ -1880,7 +2072,8 @@ pub fn settings_view(paths: &Paths) -> SettingsView {
         mysql_enabled: st.mysql_enabled,
         mysql_log: mysql_log_path(paths, &st).display().to_string(),
         password_is_default: st.mysql_password == settings::DEFAULT_DB_PASSWORD,
-        mysql_running: proc::is_running(paths, MYSQL),
+        mysql_running: proc::is_running(paths, Db::V84.proc()),
+        mysql_versions: mysql_versions(paths),
     }
 }
 
@@ -1892,21 +2085,22 @@ fn mysql_log_path(paths: &Paths, st: &Settings) -> PathBuf {
 }
 
 /// Restart MySQL so it reads its new settings. Does nothing when it is not running.
+/// Restart every running server so that it reads its new settings.
 fn restart_mysql(paths: &Paths, r: &Runner) -> Result<()> {
-    if !proc::is_running(paths, MYSQL) {
-        return Ok(());
+    for v in Db::ALL {
+        if proc::is_running(paths, v.proc()) {
+            proc::stop(r, paths, v.proc())?;
+            ensure_db(paths, r, v)?;
+        }
     }
-    proc::stop(r, paths, MYSQL)?;
-    ensure_db(paths, r)
+    Ok(())
 }
 
-/// Change the password of the database user `root`. MySQL must be running.
-/// Sites keep the password in their own wp-config.php, so those need the new one too.
 pub fn change_mysql_password(paths: &Paths, r: &Runner, new: &str) -> Result<()> {
     if new.trim().is_empty() || new.len() > 64 || new.chars().any(|c| c.is_control()) {
         bail!("choose a password of 1 to 64 characters, with no line breaks");
     }
-    if !proc::is_running(paths, MYSQL) {
+    if !proc::is_running(paths, Db::V84.proc()) {
         bail!("start the services first, then change the password");
     }
     let pw = settings::sql_quote(new);
@@ -1916,7 +2110,20 @@ pub fn change_mysql_password(paths: &Paths, r: &Runner, new: &str) -> Result<()>
          ALTER USER IF EXISTS 'root'@'::1' IDENTIFIED WITH mysql_native_password BY '{pw}'; \
          FLUSH PRIVILEGES;"
     );
-    mysql_exec(paths, r, &sql, true)?;
+    // Every version that has data gets the new password. All of them must be running first,
+    // so a server that cannot start leaves the password unchanged everywhere.
+    let versions: Vec<Db> = Db::ALL.into_iter().filter(|v| *v == Db::V84 || v.initialised(paths)).collect();
+    let was_stopped: Vec<Db> = versions.iter().copied().filter(|v| !proc::is_running(paths, v.proc())).collect();
+    for v in &versions {
+        components::ensure(paths, r, &[v.component()])?;
+        ensure_db(paths, r, *v)?;
+    }
+    for v in &versions {
+        mysql_exec(paths, r, *v, &sql, true)?;
+    }
+    for v in was_stopped {
+        proc::stop(r, paths, v.proc())?;
+    }
     let mut st = Settings::load(paths);
     st.mysql_password = new.to_string();
     if !r.dry_run {
@@ -1988,7 +2195,9 @@ pub fn set_mysql_enabled(paths: &Paths, r: &Runner, on: bool) -> Result<()> {
     st.mysql_enabled = on;
     save_settings(paths, r, &st)?;
     if !on {
-        proc::stop(r, paths, MYSQL)?;
+        for v in Db::ALL {
+            proc::stop(r, paths, v.proc())?;
+        }
     }
     Ok(())
 }
@@ -2007,6 +2216,9 @@ pub fn apply_ports(paths: &Paths, r: &Runner, http: u16, https: u16, mysql: u16)
     if mysql < 1024 {
         bail!("the MySQL port must be between 1024 and 65535");
     }
+    if [http, https, mysql].iter().any(|p| *p == 3309 || *p == 3310) {
+        bail!("ports 3309 and 3310 are kept for MySQL 5.7 and 8.0");
+    }
     if http == https || http == mysql || https == mysql {
         bail!("each service needs its own port");
     }
@@ -2018,7 +2230,7 @@ pub fn apply_ports(paths: &Paths, r: &Runner, http: u16, https: u16, mysql: u16)
     if new == old {
         return Ok(StartReport::default());
     }
-    let was_running = proc::is_running(paths, APACHE) || proc::is_running(paths, MYSQL);
+    let was_running = proc::is_running(paths, APACHE) || Db::ALL.into_iter().any(|v| proc::is_running(paths, v.proc()));
     if was_running {
         shutdown_all(paths, r)?;
     }
@@ -2043,7 +2255,7 @@ pub fn apply_ports(paths: &Paths, r: &Runner, http: u16, https: u16, mysql: u16)
 pub fn detect_free_ports(paths: &Paths) -> (u16, u16, u16) {
     let st = Settings::load(paths);
     let ours_web = proc::is_running(paths, APACHE);
-    let ours_db = proc::is_running(paths, MYSQL);
+    let ours_db = proc::is_running(paths, Db::V84.proc());
     let pick = |wanted: &[u16], current: u16, ours: bool, avoid: &[u16]| {
         wanted
             .iter()
@@ -2065,7 +2277,7 @@ mod db_tests {
     fn parses_database_rows() {
         let rows = parse_db_rows("achsedu_db\t42\t12.5\nusd-new\t0\t0\n\nbad\n");
         assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0], DbEntry { name: "achsedu_db".into(), tables: 42, mb: 12.5, site: None });
+        assert_eq!(rows[0], DbEntry { name: "achsedu_db".into(), tables: 42, mb: 12.5, site: None, mysql: "8.4".into() });
         assert_eq!(rows[1].name, "usd-new");
     }
 

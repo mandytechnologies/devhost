@@ -18,6 +18,8 @@ use std::time::Duration;
 pub enum Component {
     Mailpit,
     Mysql,
+    Mysql80,
+    Mysql57,
     WpCli,
     /// Elasticsearch 8.
     Search,
@@ -36,6 +38,8 @@ impl Component {
         match self {
             Component::Mailpit => "mailpit".into(),
             Component::Mysql => "mysql".into(),
+            Component::Mysql80 => "mysql80".into(),
+            Component::Mysql57 => "mysql57".into(),
             Component::WpCli => "wp-cli".into(),
             Component::Search => "search".into(),
             Component::Search7 => "search7".into(),
@@ -50,6 +54,8 @@ impl Component {
         match id {
             "mailpit" => Some(Component::Mailpit),
             "mysql" => Some(Component::Mysql),
+            "mysql80" => Some(Component::Mysql80),
+            "mysql57" => Some(Component::Mysql57),
             "wp-cli" => Some(Component::WpCli),
             "search" => Some(Component::Search),
             "search7" => Some(Component::Search7),
@@ -66,6 +72,8 @@ impl Component {
         match self {
             Component::Mailpit => "Mail catcher (Mailpit)".into(),
             Component::Mysql => "Database (MySQL 8.4)".into(),
+            Component::Mysql80 => "Database (MySQL 8.0)".into(),
+            Component::Mysql57 => "Database (MySQL 5.7)".into(),
             Component::WpCli => "WP-CLI".into(),
             Component::Search => "Elasticsearch 8".into(),
             Component::Search7 => "Elasticsearch 7".into(),
@@ -84,7 +92,7 @@ impl Component {
         let d = self.dir(paths);
         match self {
             Component::Mailpit => d.join("mailpit"),
-            Component::Mysql => d.join("bin/mysqld"),
+            Component::Mysql | Component::Mysql80 | Component::Mysql57 => d.join("bin/mysqld"),
             Component::WpCli => d.join("wp-cli.phar"),
             Component::Search | Component::Search7 => d.join("bin/elasticsearch"),
             Component::OpenSearch | Component::OpenSearch3 => d.join("bin/opensearch"),
@@ -111,6 +119,8 @@ impl Component {
     pub fn size_hint(&self) -> &'static str {
         match self {
             Component::Mailpit => "15 MB",
+            Component::Mysql80 => "about 200 MB",
+            Component::Mysql57 => "about 350 MB",
             Component::Mysql => "about 250 MB",
             Component::WpCli => "7 MB",
             Component::Search | Component::Search7 => "about 600 MB",
@@ -163,7 +173,10 @@ pub fn base_set(default_php: &str) -> Vec<Component> {
 }
 
 pub fn status(paths: &Paths, php_versions: &[&str]) -> Vec<ComponentStatus> {
-    let mut list = vec![Component::Mysql, Component::Mailpit, Component::WpCli];
+    let mut list = vec![Component::Mysql];
+    // The older MySQL versions are listed only once they are downloaded.
+    list.extend([Component::Mysql80, Component::Mysql57].into_iter().filter(|c| c.installed(paths)));
+    list.extend([Component::Mailpit, Component::WpCli]);
     list.extend(php_versions.iter().map(|v| Component::Php((*v).into())));
     list.iter()
         .map(|c| ComponentStatus {
@@ -283,6 +296,30 @@ pub fn mysql_candidates(p: Platform) -> Vec<String> {
         }
     }
     out
+}
+
+/// Download links to try for MySQL 8.0 (no longer updated by Oracle), newest first.
+pub fn mysql80_candidates(p: Platform) -> Vec<String> {
+    let arch = if p.arm { "arm64" } else { "x86_64" };
+    let mut out = Vec::new();
+    for patch in (30..=46).rev() {
+        for macos in ["15", "14", "13"] {
+            let file = format!("mysql-8.0.{patch}-macos{macos}-{arch}.tar.gz");
+            out.push(format!("https://cdn.mysql.com/Downloads/MySQL-8.0/{file}"));
+            out.push(format!("https://cdn.mysql.com/archives/mysql-8.0/{file}"));
+        }
+    }
+    out
+}
+
+/// MySQL 5.7.31 is the last 5.7 built for macOS, and only for Intel. Apple Silicon Macs
+/// run it through Rosetta.
+pub fn mysql57_candidates() -> Vec<String> {
+    let file = "mysql-5.7.31-macos10.14-x86_64.tar.gz";
+    vec![
+        format!("https://cdn.mysql.com/archives/mysql-5.7/{file}"),
+        format!("https://cdn.mysql.com/Downloads/MySQL-5.7/{file}"),
+    ]
 }
 
 /// Download links to try for OpenSearch 2.19 (the line Magento 2.4.8 supports), newest first.
@@ -594,23 +631,28 @@ pub fn install(paths: &Paths, r: &Runner, c: &Component) -> Result<()> {
             name.split("-darwin").next().unwrap_or(name).split("-linux").next().unwrap_or(name).to_string()
             }
         }
-        Component::Mysql => {
-            let archive = dl.join("mysql.tar.gz");
+        Component::Mysql | Component::Mysql80 | Component::Mysql57 => {
+            let (short, candidates) = match c {
+                Component::Mysql80 => ("8.0", mysql80_candidates(p)),
+                Component::Mysql57 => ("5.7", mysql57_candidates()),
+                _ => ("8.4", mysql_candidates(p)),
+            };
+            let archive = dl.join(format!("{}.tar.gz", c.id()));
             let mut chosen: Option<String> = None;
             if r.dry_run {
-                chosen = Some(mysql_candidates(p).remove(0));
+                chosen = Some(candidates[0].clone());
             } else {
-                println!("Looking for the newest MySQL 8.4 download for your Mac...");
-                for url in mysql_candidates(p) {
+                println!("Looking for the MySQL {short} download for your Mac...");
+                for url in candidates {
                     if curl_ok(&url, true) {
                         chosen = Some(url);
                         break;
                     }
                 }
             }
-            let url = chosen.context(
-                "could not find a MySQL 8.4 download for this Mac on cdn.mysql.com. Check your internet connection, or tell the DevHost developer which macOS version you use",
-            )?;
+            let url = chosen.with_context(|| {
+                format!("could not find a MySQL {short} download for this Mac on cdn.mysql.com. Check your internet connection, or tell the DevHost developer which macOS version you use")
+            })?;
             download(r, &label, &url, &archive)?;
             extract(r, &archive, &staging, 1)?;
             if !r.dry_run {
@@ -619,7 +661,7 @@ pub fn install(paths: &Paths, r: &Runner, c: &Component) -> Result<()> {
                     let _ = fs::remove_dir_all(staging.join(junk));
                 }
             }
-            url.rsplit('/').next().unwrap_or("8.4").trim_end_matches(".tar.gz").to_string()
+            url.rsplit('/').next().unwrap_or(short).trim_end_matches(".tar.gz").to_string()
         }
     };
 

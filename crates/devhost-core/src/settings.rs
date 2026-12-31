@@ -35,6 +35,9 @@ pub struct Settings {
     pub https_port: u16,
     #[serde(default = "mysql")]
     pub mysql_port: u16,
+    /// MySQL versions switched on besides 8.4, such as "5.7".
+    #[serde(default)]
+    pub mysql_versions: Vec<String>,
     /// MySQL accepts connections from other computers, not just this Mac.
     #[serde(default)]
     pub mysql_network: bool,
@@ -86,6 +89,7 @@ impl Default for Settings {
             http_port: http(),
             https_port: https(),
             mysql_port: mysql(),
+            mysql_versions: Vec::new(),
             mysql_network: false,
             mysql_password: password(),
             mysql_log: None,

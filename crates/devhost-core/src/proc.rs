@@ -140,7 +140,7 @@ pub fn stop(r: &Runner, paths: &Paths, name: &str) -> Result<()> {
         unsafe { libc::kill(target, libc::SIGTERM) };
         // A database needs time to write everything to disk. Never force it early.
         let secs = match name {
-            "mysql" => 90,
+            n if n.starts_with("mysql") => 90,
             n if is_search(n) => 30,
             _ => 8,
         };

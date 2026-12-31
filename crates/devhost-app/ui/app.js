@@ -942,6 +942,44 @@ function dbRowsHtml() {
     <button class="btn ghost sm" data-dbexport="${esc(dbKey(d))}">Export .sql</button><button class="btn ghost sm" data-dbimport="${esc(dbKey(d))}">Import .sql</button><button class="btn ghost sm" data-dbdrop="${esc(dbKey(d))}" aria-label="Delete ${esc(dbLabel(dbKey(d)))}">Delete</button></div>`).join('');
 }
 
+// "Change version" for the ticked databases; offered once a second version is switched on.
+function dbVersionPick(n) {
+  const on = dbVersions().filter((v) => v.enabled);
+  if (on.length < 2) return '';
+  return `<select class="dbver" id="dbver" aria-label="Change the MySQL version of the ticked databases" ${n && !S.busy['*'] ? '' : 'disabled'} title="${n ? '' : 'Tick one or more databases first'}">
+    <option value="">${n ? `Change version of ${n} selected…` : 'Change MySQL version…'}</option>${on.map((v) => `<option value="${v.id}">MySQL ${v.id}</option>`).join('')}</select>`;
+}
+
+function changeDbVersions(to) {
+  const picked = S.dbSel.map((key) => (S.dbs || []).find((d) => dbKey(d) === key)).filter(Boolean);
+  const move = picked.filter((d) => (d.mysql || '8.4') !== to);
+  if (!move.length) return toast(`Already on MySQL ${to}`);
+  // A database the target already has, with tables in it, is never copied over.
+  const exists = (d) => (S.dbs || []).some((x) => x.name === d.name && (x.mysql || '8.4') === to && x.tables);
+  const fresh = move.filter((d) => !exists(d)), skip = move.filter((d) => exists(d) && !d.site), reuse = move.filter((d) => exists(d) && d.site);
+  const names_ = (list) => list.map((d) => d.name).join(', ');
+  if (skip.length === move.length) return toast(`MySQL ${to} already has ${names_(skip)}, so there is nothing to copy. To copy again, delete the ${to} row first`, true);
+  const sites = move.filter((d) => d.site).map((d) => d.site);
+  const lines = [];
+  if (fresh.length) lines.push(`DevHost copies ${fresh.length === 1 ? fresh[0].name : `${fresh.length} databases`} to MySQL ${to} and keeps the old cop${fresh.length === 1 ? 'y' : 'ies'}.`);
+  if (skip.length) lines.push(`${to} already has ${names_(skip)}, so ${skip.length === 1 ? 'it' : 'they'} will not be copied.`);
+  if (reuse.length) lines.push(`${to} already has ${names_(reuse)}: the site uses that copy, without changes made since.`);
+  if (sites.length) lines.push(`Also moves to ${to}: ${sites.join(', ')}. If a config uses 127.0.0.1, set the port to ${dbVersion(to).port}.`);
+  if (to !== '8.4' && !dbVersion(to).sites.length && !sites.length) lines.push(`No site uses MySQL ${to} yet, so after a restart these are listed only once a site does.`);
+  confirmBox(`Change to MySQL ${to}?`, lines.join(' '), 'Change version', async () => {
+    const names = move.map(dbKey);
+    await act('*', `Copying to MySQL ${to}…`, () => invoke('copy_databases', { names, version: to }), (note) => { S.dbSel = []; return note; });
+    loadDbs();
+  }, '');
+}
+
+document.addEventListener('change', (e) => {
+  if (e.target.id !== 'dbver') return;
+  const to = e.target.value;
+  e.target.value = '';
+  if (to) changeDbVersions(to);
+});
+
 function pageDatabases() {
   const conn = `<div class="card"><h3>Connect from your Mac</h3><p class="mono" style="margin-top:6px;user-select:text">Host 127.0.0.1 · Port ${S.cfg ? S.cfg.mysql_port : 3306} · User root · Password root</p>
       ${dbVersions().filter((v) => v.enabled && v.id !== '8.4').map((v) => `<p class="mono" style="user-select:text">MySQL ${v.id}: port ${v.port}</p>`).join('')}
@@ -959,7 +997,7 @@ function pageDatabases() {
   return `<div class="head" data-tauri-drag-region><div data-tauri-drag-region><h1>Databases</h1><div class="sub">${S.dbs.length} on the running MySQL server${new Set(S.dbs.map((d) => d.mysql)).size > 1 ? 's' : ''}</div></div>
     <div class="tools"><button class="btn ghost" data-dbreload>Refresh</button><button class="btn" data-dbexportsel ${n ? '' : 'disabled'}>Export selected${n ? ` (${n})` : ''}</button></div></div>
     <div class="scroll"><div class="body">${conn}
-      <div style="display:flex;gap:16px;align-items:center;margin:4px 0 8px"><label style="display:flex;gap:8px;align-items:center;font-weight:600"><input type="checkbox" data-dbselall ${allOn ? 'checked' : ''}> Select all</label><input class="field" id="dbq" style="flex:1;max-width:360px" placeholder="Find a database or site…" value="${esc(S.dbQ)}" autocomplete="off" spellcheck="false"></div>
+      <div style="display:flex;gap:16px;align-items:center;margin:4px 0 8px"><label style="display:flex;gap:8px;align-items:center;font-weight:600"><input type="checkbox" data-dbselall ${allOn ? 'checked' : ''}> Select all</label><input class="field" id="dbq" style="flex:1;max-width:360px" placeholder="Find a database or site…" value="${esc(S.dbQ)}" autocomplete="off" spellcheck="false">${dbVersionPick(n)}</div>
       <div id="dbrows">${dbRowsHtml()}</div>
     </div></div>`;
 }

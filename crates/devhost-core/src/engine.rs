@@ -1551,9 +1551,58 @@ fn copy_between(paths: &Paths, r: &Runner, from: Db, to: Db, db: &str) -> Result
     if let Err(e) = load_dump(paths, r, to, db, &load, &file) {
         // Only the half-made copy is removed: the target had no tables before.
         let _ = mysql_exec(paths, r, to, &format!("DROP DATABASE `{db}`"), true);
-        bail!("{db} could not be copied to MySQL {}, so the site stays on {}. {e:#}", to.id(), from.id());
+        bail!("{db} could not be copied to MySQL {}, so it stays on {}. {e:#}", to.id(), from.id());
     }
-    Ok(format!("{db} was copied from MySQL {}", from.id()))
+    Ok(format!("{db} was copied from MySQL {} to {}", from.id(), to.id()))
+}
+
+/// Change the MySQL version of several databases at once. Each one is copied, and the old copy
+/// stays. A site that uses one of them moves with it. One failure does not stop the others.
+pub fn copy_databases(paths: &Paths, r: &Runner, items: &[(Db, String)], version: &str) -> Result<String> {
+    let Some(to) = Db::parse(version) else { bail!("MySQL {version} is not offered. Choose 8.4, 8.0 or 5.7") };
+    if !to.enabled(&Settings::load(paths)) {
+        bail!("switch MySQL {} on first, on the MySQL page", to.id());
+    }
+    let (mut done, mut failed) = (Vec::new(), Vec::new());
+    for (from, db) in items {
+        if *from == to {
+            done.push(format!("{db} is already on MySQL {}", to.id()));
+            continue;
+        }
+        match copy_one(paths, r, *from, to, db) {
+            Ok(note) => done.push(note),
+            Err(e) => failed.push(format!("{db}: {e:#}")),
+        }
+    }
+    if !failed.is_empty() {
+        let rest = if done.is_empty() { String::new() } else { format!(". The others: {}", done.join(". ")) };
+        bail!("Not changed: {}{rest}", failed.join(". "));
+    }
+    Ok(done.join(". "))
+}
+
+fn copy_one(paths: &Paths, r: &Runner, from: Db, to: Db, db: &str) -> Result<String> {
+    check_db_name(db)?;
+    let sites: Vec<String> = Registry::load(paths)?
+        .sites
+        .values()
+        .filter(|e| e.mysql == from.id() && load_site(&e.root).map(|c| c.db_name() == db).unwrap_or(false))
+        .map(|e| e.name.clone())
+        .collect();
+    if !sites.is_empty() {
+        // Moving a site copies its database.
+        let notes = sites.iter().map(|name| set_site_mysql(paths, r, name, to.id())).collect::<Result<Vec<_>>>()?;
+        return Ok(notes.join(". "));
+    }
+    if skip_db() {
+        return Ok(format!("{db} was not copied: database steps are switched off"));
+    }
+    if !r.dry_run {
+        crate::mysql::check_can_run(to)?;
+    }
+    components::ensure(paths, r, &[to.component()])?;
+    ensure_db(paths, r, to)?;
+    copy_between(paths, r, from, to, db)
 }
 
 /// Offer a MySQL version to sites, or stop offering it. Its databases are always kept.

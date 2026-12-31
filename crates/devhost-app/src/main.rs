@@ -563,6 +563,17 @@ async fn drop_database(name: String) -> Result<(), String> {
     .await
 }
 
+/// `names` are the keys of the ticked databases, like `shop_db` or `5.7:shop_db`.
+#[tauri::command]
+async fn copy_databases(names: Vec<String>, version: String) -> Result<String, String> {
+    blocking(move || {
+        let _g = lock();
+        let items: Vec<_> = names.iter().map(|n| app::db_key(n)).map(|(v, db)| (v, db.to_string())).collect();
+        engine::copy_databases(&Paths::discover()?, &runner(), &items, &version)
+    })
+    .await
+}
+
 #[tauri::command]
 async fn set_site_database(name: String, database: Option<String>) -> Result<SiteStatus, String> {
     blocking(move || {
@@ -972,6 +983,7 @@ fn main() {
             export_databases,
             import_database,
             drop_database,
+            copy_databases,
             set_site_database,
             add_alias,
             remove_alias,

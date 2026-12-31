@@ -42,7 +42,7 @@ const ICON = {
   settings: '<path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/>',
   logs: '<path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4M9 12h6M9 16h6"/>',
 };
-const NAV = [['sites', 'Sites'], ['services', 'Services'], ['databases', 'Databases'], ['mail', 'Mail catcher'], ['search', 'Search'], ['apache', 'Apache'], ['mysql', 'MySQL'], ['ports', 'Ports'], ['logs', 'Logs'], ['settings', 'Settings']];
+const NAV = [['sites', 'Sites'], ['services', 'Services'], ['databases', 'Databases'], ['mail', 'Mail catcher'], ['search', 'Search Engine'], ['apache', 'Apache'], ['mysql', 'MySQL'], ['ports', 'Ports'], ['logs', 'Logs'], ['settings', 'Settings']];
 
 // ---------- helpers ----------
 
@@ -504,6 +504,7 @@ function rowHtml(s) {
     <div style="min-width:0"><div class="nm">${esc(s.name)}</div><div class="path">${esc(tilde(s.folder))}</div></div>
     <div style="min-width:0"><button class="url ${s.running ? '' : 'off'}" data-site="${esc(s.name)}" title="Open ${esc(s.url)}">${esc(s.url)}</button></div>
     <div><span class="chip">${esc(s.php)}</span></div>
+    <div><span class="chip">${esc(s.mysql || '8.4')}</span></div>
     <div>${s.https ? '<span class="chip ok">Trusted</span>' : '<span class="chip off">Off</span>'}</div>
     <div class="status ${state}">
       ${busy ? '<span class="spin"></span>' : '<span class="dot"></span>'}
@@ -552,7 +553,7 @@ function searchChip(s) {
 
 function pendingRow(p) {
   return `<div class="cols row"><div><div class="nm">${esc(p.name)}</div><div class="path">${esc(tilde(p.folder))}</div></div>
-    <div class="url off">${esc(p.url)}</div><div><span class="chip">${esc(p.php)}</span></div><div></div>
+    <div class="url off">${esc(p.url)}</div><div><span class="chip">${esc(p.php)}</span></div><div><span class="chip">${esc(p.mysql)}</span></div><div></div>
     <div class="status busy"><span class="spin"></span><span>Starting…</span></div><div></div></div>`;
 }
 
@@ -592,7 +593,7 @@ function pageSites() {
   return `<div class="head" data-tauri-drag-region><div data-tauri-drag-region><h1>Sites</h1><div class="sub" id="sub">${subText()}</div></div>
     <div class="tools"><span id="svcbtn">${svcBtnHtml()}</span><label class="search"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="6"/><path d="m20 20-4-4"/></svg><input id="q" placeholder="Search sites" value="${esc(S.q)}"></label>
     <button class="btn" data-add><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.6" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>Add site</button></div></div>
-    <div class="cols thead"><div>Site</div><div>Local URL</div><div>PHP</div><div>SSL</div><div>Status</div><div>Search</div></div>
+    <div class="cols thead"><div>Site</div><div>Local URL</div><div>PHP</div><div>MySQL</div><div>SSL</div><div>Status</div><div>Search</div></div>
     <div class="scroll" id="rows">${rowsHtml()}</div>
     <div class="bar" id="bar">${barHtml()}</div>`;
 }
@@ -668,7 +669,7 @@ function openAdd() {
     if (f.database === '+' && database && !/^[A-Za-z0-9_]{1,64}$/.test(database)) return toast('A database name can use letters, numbers and underscores only.', true);
     root.innerHTML = '';
     pollProgress();
-    S.pending = { name, folder: f.folder, php: f.php, url: `${f.https ? 'https' : 'http'}://${domain}` };
+    S.pending = { name, folder: f.folder, php: f.php, mysql: f.mysql, url: `${f.https ? 'https' : 'http'}://${domain}` };
     S.page = 'sites'; render();
     try {
       await invoke('add_site', { args: { folder: f.folder, name, domain, php: f.php, docroot: f.docroot || '.', https: f.https, database: database || null, mysql: f.mysql === '8.4' ? null : f.mysql } });
@@ -945,12 +946,12 @@ function engineCard(e) {
 function pageSearch() {
   const v = S.search;
   const sub = 'Elasticsearch and OpenSearch, in the version each site needs';
-  if (!v || !v.engines) return headHtml('Search', sub) + '<div class="scroll"><div class="body"><div class="card"><p>Loading…</p></div></div></div>';
+  if (!v || !v.engines) return headHtml('Search Engine', sub) + '<div class="scroll"><div class="body"><div class="card"><p>Loading…</p></div></div></div>';
   const anyOn = v.engines.some((e) => e.enabled);
   const sites = v.sites.length
     ? v.sites.map((s) => `<div class="line"><div class="grow"><div class="t">${esc(s.name)}</div><div class="s mono">${esc(s.domain)} · prefix ${esc(s.prefix)}</div></div>${engineSeg(s.name, engineOf(s.engine), !s.on)}<button class="switch ${s.on ? 'on' : ''}" role="switch" aria-checked="${s.on}" aria-label="Search for ${esc(s.name)}" data-sitesearch="${esc(s.name)}"></button></div>`).join('')
     : '<div class="card"><p>No sites yet. Add a site first.</p></div>';
-  return `<div class="head" data-tauri-drag-region><div data-tauri-drag-region><h1>Search</h1><div class="sub">${sub}</div></div></div>
+  return `<div class="head" data-tauri-drag-region><div data-tauri-drag-region><h1>Search Engine</h1><div class="sub">${sub}</div></div></div>
     <div class="scroll"><div class="body">
       ${S.dl || S.busy.search ? `<div class="card" role="status"><div class="t" style="font-weight:600">${esc(S.dl || S.busy.search)}</div><div class="pbar${S.dlPct == null ? ' ind' : ''}" aria-hidden="true"><span style="${S.dlPct == null ? '' : `width:${S.dlPct}%`}"></span></div></div>` : ''}
       <div style="display:flex;align-items:center;justify-content:space-between;gap:10px"><div class="sec" style="margin:0">Engines</div><button class="btn ghost sm" data-searchcheck>Check for updates</button></div>
